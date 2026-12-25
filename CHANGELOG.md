@@ -1,0 +1,13 @@
+# Changes since 0d1562f
+
+* Added shell option presets, XDG fallback, here strings, ANSI-C escapes,
+  capture and pipeline arrays, mapfile/readarray, eval, builtin, hash, shopt
+  and synthetic traps. See [limits](COMPATIBILITY.md).
+* Fixed status handling in lists and substitutions, background PID ownership,
+  recursive glob result allocation, array growth and redirection buffering.
+  Bounded brace products and replaced linear integer exponentiation.
+* Added editor hooks, developer command completions, character and word
+  suggestion acceptance, bracketed paste, improved cluster deletion and
+  locked history appends. Startup defaults changed for noninteractive scripts.
+* Rebuilt the bilingual static site with a Wasm lexer, virtual session,
+  browser checks and measured performance tables.

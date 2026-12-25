@@ -74,6 +74,8 @@ for script in [
     'command -v echo; command -v cat; type -t printf; type -t cat',
     'echo(){ printf fake; }; command echo real',
     'echo "$-"; set -ET; echo "$-"; set +hB; echo "$-"',
+    'echo "\u0024{99999999999999999999999999}"',
+    'test "$BASHPID" = "$$"; echo $?; echo "$LINENO"',
     "hash cat; hash -t cat; hash -r",
     "builtin echo yes; eval 'echo hello'",
     "export TEST_VALUE=42; printenv TEST_VALUE > out; echo err >&2; cat out",
@@ -92,6 +94,13 @@ for i in range(32):
     rc, out, err, _ = run([exe], 'echo unsafe; echo '+rng.choice(["'", '"'])+'a'*i)
     assert rc == 2 and not out and err
     checks += 1
+for invalid in ['echo $(abc', 'cat <(echo test', 'echo \u0024{bad', '[[ 1 == 1', 'echo x 9999999999999999999999>file']:
+    rc, out, err, files = run([exe], 'echo unsafe; '+invalid)
+    assert rc == 2 and not out and err and 'file' not in files, (invalid, rc, out, err)
+    checks += 1
+rc, out, err, files = run([exe], 'set -u; echo "$absent" > out; echo unsafe')
+assert rc != 0 and not out and b'unbound' in err and 'out' not in files
+checks += 1
 for name, args, samples in [
     ('dash', [], ['echo {1..3}', 'x=value; echo "$x"']),
     ('zsh', ['-f', '-o', 'autocd'], ['echo {5..1}', 'echo **/*.c', 'src 2>/dev/null; echo $?; echo *.c']),
@@ -103,3 +112,11 @@ for name, args, samples in [
     for case in samples:
         check(case, [path, *args], 'posix' if name=='dash' else name)
 print('Differential and malformed input checks:', checks)
+
+# Exercise the script stream reader separately from -c, across MAX_LINE.
+with tempfile.TemporaryDirectory() as work:
+    script = Path(work) / 'long-line.sh'
+    script.write_text('echo "' + 'A' * 86000 + '"\necho done\n')
+    p = subprocess.run([exe, script], capture_output=True, timeout=5)
+    assert (p.returncode, p.stderr, p.stdout) == (0, b'', b'A'*86000 + b'\ndone\n')
+    print('Long physical script line: PASS')

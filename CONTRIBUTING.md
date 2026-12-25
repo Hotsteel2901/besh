@@ -24,6 +24,8 @@ an isolated runner because some original cases use fixed /tmp paths.
 
 ## Checks
 
+Host CI restores the default SIGPIPE disposition for both shells before legacy comparisons. Ignored SIGPIPE can interleave diagnostics from concurrent pipeline writers with reader output.
+
 Build with make clean and make CC=clang CFLAGS='-O2 -Wall -Wextra -Werror'.
 Run make test, make test-compat and make test-asan. Install Bash, Dash, Zsh,
 Fish, Python 3, Git and a C compiler. Run make fuzz-lexer CC=clang and

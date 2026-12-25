@@ -7,6 +7,8 @@
  * ================================================================ */
 
 #include "lexer.h"
+#include <limits.h>
+#include <errno.h>
 
 Lexer *lexer_new(const char *input) {
     Lexer *l = sh_malloc(sizeof(Lexer));
@@ -150,6 +152,10 @@ static void lex_copy_dollar_paren(Lexer *l, char **buf, int *blen, int *bcap) {
         else if (d == ')') { depth--; if (depth == 0) { i++; break; } }
         i++;
     }
+    if (depth) {
+        l->syntax_error = 1;
+        if (!l->quiet) fprintf(stderr, "besh: line %d: unterminated substitution\n", l->lineno);
+    }
     for (int k = start; k < i; k++)
         lex_append_raw(buf, blen, bcap, (unsigned char)l->input[k]);
     l->pos = i;
@@ -199,7 +205,8 @@ static int lex_process_sub(Lexer *l, char **buf, int *blen, int *bcap) {
         else if (d == ')') { depth--; if (depth == 0) { i++; break; } }
         i++;
     }
-    if (depth != 0) {                 /* unterminated — treat as plain text */
+    if (depth != 0) {
+        l->syntax_error = 1;
         if (!l->quiet) fprintf(stderr, "besh: unterminated process substitution\n");
         return 0;
     }
@@ -243,6 +250,10 @@ static void lex_copy_dollar_brace(Lexer *l, char **buf, int *blen, int *bcap) {
         if (d == '$' && i + 1 < l->len && l->input[i + 1] == '{') { depth++; i += 2; continue; }
         if (d == '}') { depth--; if (depth == 0) { i++; break; } }
         i++;
+    }
+    if (depth) {
+        l->syntax_error = 1;
+        if (!l->quiet) fprintf(stderr, "besh: line %d: unterminated substitution\n", l->lineno);
     }
     for (int k = start; k < i; k++)
         lex_append_raw(buf, blen, bcap, (unsigned char)l->input[k]);
@@ -709,6 +720,7 @@ static void lex_double_bracket(Lexer *l) {
         int skipped_blanks = (probe > l->pos);
 
         if (probe >= l->len) {
+            l->syntax_error = 1;
             if (!l->quiet) fprintf(stderr, "besh: [[: missing `]]'\n");
             break;
         }
@@ -911,7 +923,16 @@ int lexer_next(Lexer *l) {
         while (p < l->len && l->input[p] >= '0' && l->input[p] <= '9') p++;
         if (p < l->len && (l->input[p] == '>' || l->input[p] == '<')) {
             int fdlen = p - l->pos;
-            int fdnum = atoi(l->input + l->pos);
+            errno = 0;
+            long descriptor = strtol(l->input + l->pos, NULL, 10);
+            if (errno || descriptor > INT_MAX) {
+                l->syntax_error = 1;
+                if (!l->quiet) fprintf(stderr, "besh: line %d: descriptor too large\n", l->lineno);
+                l->pos = l->len;
+                l->token_text = sh_strdup("");
+                return l->token_type = TOK_EOF;
+            }
+            int fdnum = (int)descriptor;
             char dir = l->input[p];
             p++;
 

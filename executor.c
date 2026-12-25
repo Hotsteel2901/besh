@@ -657,6 +657,11 @@ static int execute_simple(ASTNode *node, int background_child) {
     /* Expansion only borrows the AST strings and owns its result. */
     char **expanded_argv = expand_words_q(node->argv, node->argv_quoted, &expanded_argc);
 
+    if (sh->exit_request) {
+        var_free_list(expanded_argv, expanded_argc);
+        return 1;
+    }
+
     /* ---- detect leading variable assignments (NAME=value ...) ---- */
     int n_assign = 0;
     while (n_assign < expanded_argc && is_assignment(expanded_argv[n_assign]))
@@ -1358,7 +1363,7 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
         sh->in_condition++;
         ret = execute_node_internal(node->left, NULL, NULL, async);
         sh->in_condition--;
-        if (sh->running && !sh->return_request &&
+        if (sh->running && !sh->exit_request && !sh->return_request &&
             ((node->type == NODE_AND) == (ret == 0))) {
             ret = execute_node_internal(node->right, NULL, NULL, async);
             exempt_errexit = sh->last_exempt;

@@ -169,11 +169,23 @@ static char *param_get(const char *name, int *is_set) {
         }
     }
 
+    if (!strcmp(name, "BASHPID") || !strcmp(name, "LINENO")) {
+        char number[32];
+        long value = !strcmp(name, "BASHPID") ? (long)getpid() :
+                     (sh->linenum > 0 ? sh->linenum : 1);
+        snprintf(number, sizeof(number), "%ld", value);
+        return sh_strdup(number);
+    }
     int alldig = 1;
     for (const char *q = name; *q; q++)
         if (!(*q >= '0' && *q <= '9')) { alldig = 0; break; }
     if (alldig) {
-        int idx = atoi(name);
+        errno = 0;
+        long idx = strtol(name, NULL, 10);
+        if (errno == ERANGE || idx < 0 || idx > sh->npositional) {
+            if (is_set) *is_set = 0;
+            return sh_strdup("");
+        }
         if (idx == 0) {   /* ${0} — shell name */
             char *shell = sh_getenv("0");
             return sh_strdup(shell ? shell : "besh");

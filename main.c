@@ -2274,6 +2274,12 @@ void shell_destroy(void) {
         history_save();
         term_restore();
     }
+    /* No signal handler may retain access to storage being destroyed. */
+    sigset_t trapped;
+    sigemptyset(&trapped);
+    for (int sig = 1; sig < NSIG; sig++)
+        if (sh->traps[sig]) sigaddset(&trapped, sig);
+    sigprocmask(SIG_BLOCK, &trapped, NULL);
     /* drop the trap table and its pending flags */
     for (int s = 1; s < NSIG; s++) free(sh->traps[s]);
     free((void *)sh->trap_pending);
@@ -2451,7 +2457,7 @@ static void prompt_render(const char *fmt, char *out, size_t outsz) {
     Shell *sh = shell_get();
     char host[HOST_NAME_MAX + 1] = "";
     char fqdn[HOST_NAME_MAX + 1] = "";
-    gethostname(fqdn, sizeof(fqdn));
+    gethostname(fqdn, sizeof(fqdn)-1);
     snprintf(host, sizeof(host), "%s", fqdn);
     char *dot = strchr(host, '.');
     if (dot) *dot = '\0';
@@ -2474,7 +2480,7 @@ static void prompt_render(const char *fmt, char *out, size_t outsz) {
     if (base && base[1]) base++; else base = cwd;
 
     char branch[256] = "";
-    char *gb = get_git_branch();
+    char *gb = strstr(fmt, "%g") ? get_git_branch() : NULL;
     if (gb) {
         snprintf(branch, sizeof(branch), "\x1b[1;33m ( %s )\x1b[0m", gb);
         free(gb);
@@ -2504,7 +2510,7 @@ static void prompt_render(const char *fmt, char *out, size_t outsz) {
                 o += snprintf(out+o, outsz-o, "%d", sh->nhist + 1);
                 p++; continue;
             case '%': o += snprintf(out+o, outsz-o, "%%"); p++; continue;
-            case '\0': out[o++] = '%'; p--; continue;
+            case '\0': out[o++] = '%'; continue;
             default:
                 out[o++] = '%'; continue;
             }
@@ -2528,13 +2534,13 @@ static void prompt_render(const char *fmt, char *out, size_t outsz) {
             case 'n': o += snprintf(out+o, outsz-o, "\n"); p++; continue;
             case 'e': o += snprintf(out+o, outsz-o, "\x1b"); p++; continue;
             case '\\': out[o++] = '\\'; p++; continue;
-            case '\0': out[o++] = '\\'; p--; continue;
+            case '\0': out[o++] = '\\'; continue;
             default: out[o++] = '\\'; continue;
             }
         }
         out[o++] = *p;
     }
-    out[o] = '\0';
+    out[(size_t)o < outsz ? (size_t)o : outsz-1] = '\0';
 }
 
 static void build_prompt(void) {
@@ -2553,9 +2559,15 @@ int sh_run_stream(FILE *f) {
     size_t acclen = 0;
     int prev_kind = 0;
     int ret = sh->exit_status;
-    char buf[MAX_LINE];
-
-    while (fgets(buf, sizeof(buf), f)) {
+    char *buf = NULL;
+    size_t capacity = 0;
+    for (;;) {
+        errno = 0;
+        if (getline(&buf, &capacity, f) < 0) {
+            if (errno == EINTR) { clearerr(f); continue; }
+            if (ferror(f)) { perror("besh: input"); ret = 1; free(acc); acc = NULL; }
+            break;
+        }
         sh->linenum++;
         size_t l = strlen(buf);
         while (l > 0 && (buf[l - 1] == '\n' || buf[l - 1] == '\r'))
@@ -2590,6 +2602,7 @@ int sh_run_stream(FILE *f) {
         }
         if (!sh->running) break;
     }
+    free(buf);
     if (acc) {
         if (acclen > 0) ret = execute_string(acc);
         free(acc);

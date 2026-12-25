@@ -638,7 +638,7 @@ static void exec_array_literal(const char *word, int export_flag) {
 }
 
 /* ---- execute a single simple command ------------------------- */
-int execute_command(ASTNode *node) {
+static int execute_simple(ASTNode *node, int background_child) {
     if (!node || node->type != NODE_COMMAND) return 1;
     if (node->argc == 0) return 0;
 
@@ -920,7 +920,8 @@ int execute_command(ASTNode *node) {
     /* Resolve in the parent so subsequent commands share cached hits. */
     char *resolved = resolve_path(cmd_argv[0]);
     fflush(NULL);
-    pid_t pid = fork();
+    /* A simple background job already owns the PID exposed through $!. */
+    pid_t pid = background_child ? 0 : fork();
     if (pid < 0) {
         perror("besh: fork");
         free(resolved);
@@ -971,6 +972,10 @@ int execute_command(ASTNode *node) {
     for (int j = 0; j < expanded_argc; j++) free(expanded_argv[j]);
     free(expanded_argv);
     return ret;
+}
+
+int execute_command(ASTNode *node) {
+    return execute_simple(node, 0);
 }
 
 /* ---- execute a pipeline -------------------------------------- */
@@ -1425,7 +1430,9 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
              * printf (pwd, jobs, type, …) would lose its buffered output
              * whenever stdout is a pipe or a file rather than a terminal.
              * Flush explicitly, exactly as the pipeline child does. */
-            int bgret = execute_node_internal(node->left, NULL, NULL, 0);
+            int bgret = node->left && node->left->type == NODE_COMMAND
+                      ? execute_simple(node->left, 1)
+                      : execute_node_internal(node->left, NULL, NULL, 0);
             fflush(NULL);
             _exit(bgret);
         } else {

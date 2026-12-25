@@ -686,6 +686,7 @@ static OptionEntry option_table[] = {
     {"noglob",          offsetof(Shell, opt_noglob)},
     {"errexit",         offsetof(Shell, opt_errexit)},
     {"nounset",         offsetof(Shell, opt_nounset)},
+    {"lastpipe", offsetof(Shell, opt_lastpipe)},
     {"inherit_errexit", offsetof(Shell, opt_inherit_errexit)},
     {"braceexpand", offsetof(Shell, opt_braceexpand)},
     {"hashall", offsetof(Shell, opt_hashall)},
@@ -718,7 +719,7 @@ static void options_print(void) {
 }
 
 static int builtin_shopt(int argc, char **argv) {
-    const char *names[] = {"autocd", "globstar", "nullglob", "dotglob", "inherit_errexit", NULL};
+    const char *names[] = {"autocd", "globstar", "nullglob", "dotglob", "inherit_errexit", "lastpipe", NULL};
     int set = -1, quiet = 0, i = 1, rc = 0;
     for (; i < argc && argv[i][0] == '-'; i++) {
         if (!strcmp(argv[i], "-s")) set = 1;
@@ -1140,46 +1141,80 @@ int builtin_pwd(int argc, char **argv) {
 /* ================================================================
  *  type name...  — show how a command would be interpreted
  * ================================================================ */
-int builtin_type(int argc, char **argv) {
-    if (argc < 2) return 0;
-
+static int describe(const char *name, char mode) {
     Shell *sh = shell_get();
-    for (int i = 1; i < argc; i++) {
-        /* check builtins */
-        if (builtin_is(argv[i])) {
-            printf("%s is a shell builtin\n", argv[i]);
-            continue;
-        }
-        /* check aliases */
-        int is_alias = 0;
-        for (int j = 0; j < sh->naliases; j++) {
-            if (strcmp(sh->aliases[j].name, argv[i]) == 0) {
-                printf("%s is aliased to `%s'\n", argv[i], sh->aliases[j].value);
-                is_alias = 1;
-                break;
-            }
-        }
-        if (is_alias) continue;
-        /* check functions */
-        int is_func = 0;
-        for (int j = 0; j < sh->nfuncs; j++) {
-            if (strcmp(sh->funcs[j].name, argv[i]) == 0) {
-                printf("%s is a function\n", argv[i]);
-                is_func = 1;
-                break;
-            }
-        }
-        if (is_func) continue;
-        /* check PATH */
-        char *path = resolve_path(argv[i]);
-        if (path) {
-            printf("%s is %s\n", argv[i], path);
-            free(path);
-        } else {
-            printf("besh: type: %s: not found\n", argv[i]);
-        }
+    const char *kind = NULL;
+    for (int j = 0; j < sh->nfuncs; j++)
+        if (!strcmp(name, sh->funcs[j].name)) kind = "function";
+    if (!kind && builtin_is(name)) kind = "builtin";
+    for (int j = 0; mode != 'P' && j < sh->naliases; j++) {
+        if (strcmp(name, sh->aliases[j].name)) continue;
+        if (mode == 't') puts("alias");
+        else if (mode == 'v') printf("alias %s='%s'\n", name, sh->aliases[j].value);
+        else if (mode != 'p') printf("%s is aliased to \x60%s'\n", name, sh->aliases[j].value);
+        return 0;
     }
+    if (kind && mode != 'P') {
+        if (mode == 't') puts(kind);
+        else if (mode == 'v') puts(name);
+        else if (mode != 'p') printf("%s is a %s\n", name,
+                              !strcmp(kind,"builtin") ? "shell builtin" : kind);
+        return 0;
+    }
+    char *path = resolve_path(name);
+    if (!path) {
+        if (!mode) fprintf(stderr, "besh: type: %s: not found\n", name);
+        return 1;
+    }
+    if (mode == 't') puts("file");
+    else if (mode) puts(path);
+    else printf("%s is %s\n", name, path);
+    free(path);
     return 0;
+}
+
+int builtin_type(int argc, char **argv) {
+    int i = 1, rc = 0;
+    char mode = 0;
+    if (i < argc && argv[i][0] == '-') {
+        if (!strcmp(argv[i], "--")) i++;
+        else if (strlen(argv[i]) == 2 && strchr("tpP", argv[i][1])) mode = argv[i++][1];
+        else return 2;
+    }
+    for (; i < argc; i++) rc |= describe(argv[i], mode);
+    return rc;
+}
+
+static int builtin_command(int argc, char **argv) {
+    int i = 1;
+    if (argc == 1) return 0;
+    if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "-V")) {
+        char mode = argv[i][1] == 'v' ? 'v' : 0;
+        int found = 0;
+        for (++i; i < argc; i++) if (!describe(argv[i], mode)) found = 1;
+        return !found;
+    }
+    if (!strcmp(argv[i], "--")) i++;
+    else if (argv[i][0] == '-') return 2;
+    if (i == argc) return 0;
+    builtin_fn fn = builtin_lookup(argv[i]);
+    if (fn) return fn(argc-i, argv+i);
+    /* argv is already expanded. Do not parse it again as shell input. */
+    flush_outputs();
+    pid_t pid = fork();
+    if (pid < 0) { perror("command"); return 1; }
+    if (!pid) {
+        char *path = resolve_path(argv[i]);
+        execvp(path ? path : argv[i], argv+i);
+        int err = errno;
+        fprintf(stderr, "besh: command: %s: %s\n", argv[i], strerror(err));
+        _exit(err == ENOENT || err == ENOTDIR ? 127 : 126);
+    }
+    int status;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) { perror("command"); return 1; }
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
 /* ================================================================
@@ -2679,10 +2714,11 @@ int builtin_false(int argc, char **argv) { (void)argc; (void)argv; return 1; }
 int builtin_exec(int argc, char **argv) {
     if (argc < 2) return 0;
     char *path = resolve_path(argv[1]);
-    if (!path) path = argv[1];
-    execvp(path, argv + 1);
-    fprintf(stderr, "besh: exec: %s: %s\n", argv[1], strerror(errno));
-    return 1;
+    execvp(path ? path : argv[1], argv + 1);
+    int err = errno;
+    free(path);
+    fprintf(stderr, "besh: exec: %s: %s\n", argv[1], strerror(err));
+    return err == ENOENT || err == ENOTDIR ? 127 : 126;
 }
 
 /* ================================================================
@@ -3118,6 +3154,8 @@ typedef struct {
 } BuiltinEntry;
 
 static const BuiltinEntry builtins[] = {
+    {"command", builtin_command},
+    {"printf", builtin_printf},
     {"hash", builtin_hash},
     {"eval", builtin_eval},
     {"builtin", builtin_dispatch},

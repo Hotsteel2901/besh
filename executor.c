@@ -696,30 +696,14 @@ static int execute_simple(ASTNode *node, int background_child) {
 
     /* first, check if it's a shell function */
     Function *fn = exec_func_lookup(cmd_argv[0]);
-    if (fn) {
-        int ret = call_shell_function(fn, cmd_argc - 1, cmd_argv + 1);
-        /* restore env from prefix assignments */
-        for (int i2 = 0; i2 < n_assign; i2++) {
-            char *eq = strchr(expanded_argv[i2], '=');
-            *eq = '\0';
-            char *old = sh_getenv(expanded_argv[i2]);
-            if (old) setenv(expanded_argv[i2], old, 1);
-            else unsetenv(expanded_argv[i2]);
-            *eq = '=';
-        }
-        for (int j = 0; j < expanded_argc; j++) free(expanded_argv[j]);
-        free(expanded_argv);
-        return ret;
-    }
-
     /* check builtins */
     builtin_fn bf = builtin_lookup(cmd_argv[0]);
     /* a `[[ ... ]]` condition word (marker \001) is handled by builtin_test
      * regardless of its literal text */
     if (!bf && cmd_argv[0] && cmd_argv[0][0] == '\001')
         bf = builtin_lookup("test");
-    if (bf) {
-        /* handle redirections for builtins */
+    if (bf || fn) {
+        /* Functions and builtins share descriptor restoration. */
         int saved_stdin = -1, saved_stdout = -1, saved_stderr = -1;
         int redir_failed = 0;
 
@@ -839,8 +823,9 @@ static int execute_simple(ASTNode *node, int background_child) {
             return 1;
         }
 
-        int ret = bf(cmd_argc, cmd_argv);
-        if (node->redirs) fflush(NULL);
+        int ret = fn ? call_shell_function(fn, cmd_argc - 1, cmd_argv + 1)
+                     : bf(cmd_argc, cmd_argv);
+        if (node->redirs) flush_outputs();
 
         /* restore fds */
         if (saved_stdin >= 0)  { dup2(saved_stdin, STDIN_FILENO); close(saved_stdin); }
@@ -919,7 +904,7 @@ static int execute_simple(ASTNode *node, int background_child) {
 
     /* Resolve in the parent so subsequent commands share cached hits. */
     char *resolved = resolve_path(cmd_argv[0]);
-    fflush(NULL);
+    flush_outputs();
     /* A simple background job already owns the PID exposed through $!. */
     pid_t pid = background_child ? 0 : fork();
     if (pid < 0) {
@@ -1000,7 +985,7 @@ int execute_pipeline(ASTNode *pipeline) {
         return 2;
     }
     if (cur) cmds[ncmds++] = cur;
-    fflush(NULL);
+    flush_outputs();
     /* reverse to original order */
     for (int i = 0; i < ncmds / 2; i++) {
         ASTNode *tmp = cmds[i];
@@ -1020,7 +1005,9 @@ int execute_pipeline(ASTNode *pipeline) {
         }
     }
 
-    for (int i = 0; i < ncmds; i++) {
+    int parent_last = sh->opt_lastpipe && !sh->job_interactive && !sh->async_depth && ncmds > 1;
+    int children = ncmds - parent_last;
+    for (int i = 0; i < children; i++) {
         pid_t pid = fork();
         if (pid < 0) {
             perror("fork");
@@ -1055,65 +1042,14 @@ int execute_pipeline(ASTNode *pipeline) {
                 close(pipes[j][1]);
             }
 
-            /* set up redirections.  A stage whose redirection cannot be
-             * opened must fail on the spot: `echo hi | cat > nodir/f`
-             * used to run `cat` with the shell's own stdout still in
-             * place, so the text leaked to the terminal and the pipeline
-             * reported success.  bash reports 1 and prints nothing. */
-            if (cmds[i]->type == NODE_COMMAND && cmds[i]->redirs) {
-                if (setup_redirections(cmds[i]->redirs) < 0) {
-                    fflush(NULL);
-                    _exit(1);
-                }
-            }
-
-            /* execute the command */
-            if (cmds[i]->type == NODE_COMMAND && cmds[i]->argc > 0) {
-                /* expand variables / globs in the pipeline child */
-                int wc = cmds[i]->argc;
-                char **ex = expand_words_q(cmds[i]->argv, cmds[i]->argv_quoted, &wc);
-                if (!wc || !ex[0]) _exit(0);
-                Function *fn = exec_func_lookup(ex[0]);
-                if (fn) {
-                    int rc = call_shell_function(fn, wc - 1, ex + 1);
-                    fflush(NULL);
-                    _exit(rc);
-                }
-                builtin_fn bf = builtin_lookup(ex[0]);
-                if (bf) {
-                    int r = bf(wc, ex);
-                    for (int a = 0; a < wc; a++) free(ex[a]);
-                    free(ex);
-                    fflush(NULL);   /* _exit skips stdio flush */
-                    _exit(r);
-                }
-                char *path = resolve_path(ex[0]);
-                if (!path) path = ex[0];
-                execvp(path, ex);
-                int err = errno;
-                fprintf(stderr, "besh: %s: %s\n", ex[0], strerror(err));
-                _exit(err == ENOENT || err == ENOTDIR ? 127 : 126);
-            }
-
-            /* Anything that is not a simple command — a while/for/if/
-             * case/group/subshell/function call — used to fall through to
-             * the _exit(0) below and silently do nothing, which broke the
-             * very common `producer | while read l; do ... done` idiom.
-             * Run it here in the forked child instead: the process already
-             * has the right stdin/stdout wired to the pipe, and exiting
-             * afterwards gives the pipeline its left-to-right semantics.
-             * NB: only commands running in a child may run here — a
-             * non-async child inherits parent memory but that is fine, its
-             * results are discarded like any other pipeline stage. */
-            {
-                /* never hijack the shell while it is interactive here */
-                int saved_jc = sh->job_interactive;
-                sh->job_interactive = 0;
-                int r = execute_node_internal(cmds[i], NULL, NULL, 0);
-                sh->job_interactive = saved_jc;
-                fflush(NULL);
-                _exit(r);
-            }
+            /* A stage already has its own process. Share ordinary command
+             * dispatch, including assignments, functions and redirections. */
+            sh->job_interactive = 0;
+            int rc = cmds[i]->type == NODE_COMMAND
+                   ? execute_simple(cmds[i], 1)
+                   : execute_node_internal(cmds[i], NULL, NULL, 0);
+            flush_outputs();
+            _exit(rc);
         }
         pids[i] = pid;
 
@@ -1125,10 +1061,30 @@ int execute_pipeline(ASTNode *pipeline) {
         }
     }
 
-    /* close all pipe fds in parent */
+    /* Close every write end before running a parent stage, or the last
+     * reader could wait forever for its own copy of the writer. */
     for (int i = 0; i < ncmds - 1; i++) {
-        close(pipes[i][0]);
+        if (!parent_last || i != ncmds - 2) close(pipes[i][0]);
         close(pipes[i][1]);
+    }
+    int parent_status = 1;
+    if (parent_last) {
+        int input = pipes[ncmds-2][0];
+        int saved = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 10);
+        if (saved < 0 || dup2(input, STDIN_FILENO) < 0) {
+            perror("besh: lastpipe");
+            close(input);
+        } else {
+            close(input);
+            sh->in_condition++;
+            parent_status = execute_node_internal(cmds[ncmds-1], NULL, NULL, 0);
+            sh->in_condition--;
+            if (dup2(saved, STDIN_FILENO) < 0) {
+                perror("besh: restoring stdin");
+                parent_status = 1;
+            }
+        }
+        if (saved >= 0) close(saved);
     }
 
     /* bring pipeline to foreground */
@@ -1141,7 +1097,7 @@ int execute_pipeline(ASTNode *pipeline) {
     int last_status = 0;
     int pipefail_status = 0;      /* last non-zero, for set -o pipefail */
     for (int i = 0; i < ncmds; i++) {
-        int status = wait_for_pid(pids[i]);
+        int status = i < children ? wait_for_pid(pids[i]) : parent_status;
         char code[24];
         snprintf(code, sizeof(code), "%d", status);
         var_array_set("PIPESTATUS", i, code);
@@ -1413,13 +1369,14 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
     }
 
     case NODE_BG: {
-        fflush(NULL);
+        flush_outputs();
         pid_t pid = fork();
         if (pid < 0) {
             perror("besh: fork");
             ret = 1;
         } else if (pid == 0) {
             /* child — run in background */
+            sh->async_depth++;
             signal(SIGINT, SIG_DFL);
             signal(SIGQUIT, SIG_DFL);
             signal(SIGCHLD, SIG_DFL);   /* never inherit the shell's reaper */
@@ -1433,7 +1390,7 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
             int bgret = node->left && node->left->type == NODE_COMMAND
                       ? execute_simple(node->left, 1)
                       : execute_node_internal(node->left, NULL, NULL, 0);
-            fflush(NULL);
+            flush_outputs();
             _exit(bgret);
         } else {
             /* parent */
@@ -1478,6 +1435,7 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
     }
 
     case NODE_SUBSHELL: {
+        flush_outputs();
         pid_t pid = fork();
         if (pid < 0) {
             perror("besh: fork");
@@ -1490,7 +1448,7 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
             /* as above: flush before _exit, or a builtin's buffered output
              * is discarded when stdout is not a terminal */
             int subret = execute_node_internal(node->left, NULL, NULL, 0);
-            fflush(NULL);
+            flush_outputs();
             _exit(subret);
         } else {
             if (sh->job_interactive) {
@@ -1684,7 +1642,7 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
 
     /* undo compound-command redirections before the status propagates, so
      * a following statement writes to the shell's own stdout again */
-    if (cr_active) fflush(NULL);
+    if (cr_active) flush_outputs();
     if (cr_active) pop_compound_redirs(cr_in, cr_out, cr_err);
 
     sh->exit_status = ret;

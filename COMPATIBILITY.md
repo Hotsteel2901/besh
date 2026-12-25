@@ -24,10 +24,9 @@ braces. Other entries are descriptive. Full upstream completion scripts, real
 kernel and Android builds, login profiles and deployment scripts remain unverified.
 
 Known limitations include partial quoting and splitting semantics, source and
-subshell trap inheritance, sparse array limits, extended globs, lastpipe,
+subshell trap inheritance, sparse array limits, extended globs,
 namerefs, incomplete option flags in $-, lack of ZLE widgets, Fish event syntax
-and universal variables. Builtins and external utilities can differ. For example
-printf currently depends on a PATH executable. Only Linux x86-64 glibc was
+and universal variables. Builtins and external utilities can differ. Native printf supports common scalar formats, %b, %q and -v, with limited width handling and no time formats. lastpipe is limited to foreground pipelines without job control. Only Linux x86-64 glibc was
 verified locally. Check CI for arm64. No musl, BSD, macOS or Android claim.
 
 Reference manuals: [Bash](https://www.gnu.org/software/bash/manual/bash.html),

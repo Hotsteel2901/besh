@@ -283,7 +283,7 @@ typedef struct Shell {
     struct { pid_t pid; int status; } reaped_cache[16];
     int          reaped_next;
     pid_t        shell_pgid;
-    int          job_interactive;
+    int          job_interactive, bash_mode, command_string;
     /* PID reported by `$$`.  Captured once at startup: a child forked for
      * a command substitution, a pipeline stage or a subshell would answer
      * getpid() with its *own* pid, so `$$` used to change value between
@@ -315,6 +315,7 @@ typedef struct Shell {
     int          opt_syntaxhighlight; /* fish: colored input      */
     int          opt_histignoredups;  /* skip duplicate history   */
     int          opt_errexit;    /* set -e: exit on failed command */
+    int          opt_lastpipe, async_depth;
     int          last_single_status, sub_status, opt_inherit_errexit;
     int          opt_braceexpand, opt_hashall, opt_nullglob, opt_dotglob;
     int          opt_errtrace, opt_functrace, function_depth;
@@ -399,11 +400,13 @@ int shell_finish(int status);
 int builtin_hash(int argc, char **argv);
 void hash_reset(void);
 int builtin_mapfile(int argc, char **argv);
+int builtin_printf(int argc, char **argv);
 int builtin_eval(int argc, char **argv);
 int utf8_width(const char *s, int len);
 int utf8_next_index(const char *s, int len, int pos);
 int utf8_prev_index(const char *s, int pos);
 void reap_background(void);
+static inline void flush_outputs(void) { fflush(stdout); fflush(stderr); }
 void   shell_destroy(void);
 /* Bail out of a fatal, non-recoverable error the way bash does — but tear
  * the shell down first, so the terminal mode is restored and history is

@@ -17,7 +17,7 @@ an isolated runner because some original cases use fixed /tmp paths.
 * executor.c handles lists, condition context, pipelines, jobs and descriptor
   restoration. Small documents use a pipe and larger documents a temporary file.
 * runtime.c owns synthetic trap dispatch, command hashing, mapfile, eval and
-  initial completion rules. builtins.c registers names and parses options.
+  initial completion rules. format.c validates native printf conversions. builtins.c registers names and parses options.
 * main.c holds the session, variables, signals, editor, history, prompt and
   startup. unicode.c maps byte offsets to common editing clusters and columns.
   Signal handlers must leave allocation, parsing and job updates to safe points.

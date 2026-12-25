@@ -40,10 +40,12 @@ for line in "${lines[@]}"; do echo "$line"; done
 trap 'echo "exit=$?"' EXIT
 ~~~
 
+- printf 支持常见数字、字符串、%b、%q 和 -v 变量赋值。command -v 可查询命令，type -t 返回类别。
+- 开启 shopt -s lastpipe 后，无作业控制的前台管道可在当前 Shell 执行最后一级，例如 echo hello | read x。
 - 管道结束后立即读取 PIPESTATUS。后续简单命令将它更新为单个状态。
 - mapfile 与 readarray 支持 -t、-d、-n、-s、-O。分隔符为单字节。内建索引用 help 查询，外部命令用 type 查询。
 - set +B 关闭花括号展开，set -B 开启。花括号乘积受参数数目、内存和层数限制。hash -r 清空命令缓存，hash -t cat 查看条目，set +h 关闭缓存使用。
-- shopt -s 可开启 globstar、dotglob、nullglob、inherit_errexit。ERR、DEBUG、RETURN 在部分执行点支持，函数跟踪用 set -E 或 set -T。复杂嵌套和子 Shell 行为仍需逐例比较。
+- shopt -s 可开启 globstar、dotglob、nullglob、lastpipe、inherit_errexit。ERR、DEBUG、RETURN 在部分执行点支持，函数跟踪用 set -E 或 set -T。复杂嵌套和子 Shell 行为仍需逐例比较。
 
 ## 配置、交互与迁移
 
@@ -68,7 +70,7 @@ preexec() { echo "run $1"; }
 | --mode=zsh | 默认递归通配。交互可使用 precmd、preexec、chpwd 函数。ZLE、glob qualifiers、全局别名需要重写。 |
 | --mode=fish | 交互建议、缩写与自动切目录。将 set 和 function/end 转换为赋值及 name() { ...; }。不加载 config.fish。 |
 
-模式参数放在 -c 或脚本路径之前。所有预设共享解释器，可读取 BESH_MODE。Bash 关联数组、nameref、完整 extglob、lastpipe、完整补全选项族和作业控制仍有缺口。不要直接导入其他 Shell 的整份启动文件。旧版脚本若依赖隐式目录切换或 **，可在脚本中显式 setopt autocd globstar。
+模式参数放在 -c 或脚本路径之前。所有预设共享解释器，可读取 BESH_MODE。Bash 关联数组、nameref、完整 extglob、完整补全选项族和作业控制仍有缺口。不要直接导入其他 Shell 的整份启动文件。旧版脚本若依赖隐式目录切换或 **，可在脚本中显式 setopt autocd globstar。
 
 ## 验证与排障
 

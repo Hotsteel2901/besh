@@ -6,7 +6,7 @@ CFLAGS  := -Wall -Wextra -O2 -g
 LDFLAGS :=
 LDLIBS  :=
 
-SRCS    := main.c runtime.c unicode.c memory.c lexer.c parser.c executor.c builtins.c expand.c
+SRCS    := main.c runtime.c unicode.c memory.c format.c lexer.c parser.c executor.c builtins.c expand.c
 OBJS    := $(SRCS:.c=.o)
 TARGET  := besh
 

@@ -1,7 +1,7 @@
 # Changes since 0d1562f
 
 * Added shell option presets, XDG fallback, here strings, ANSI-C escapes,
-  capture and pipeline arrays, mapfile/readarray, eval, builtin, hash, shopt
+  capture and pipeline arrays, mapfile/readarray, eval, builtin, hash, shopt, printf, command, lastpipe
   and synthetic traps. See [limits](COMPATIBILITY.md).
 * Fixed status handling in lists and substitutions, background PID ownership,
   recursive glob result allocation, array growth and redirection buffering.

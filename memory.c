@@ -26,4 +26,3 @@ int sh_is_special_char(int c) {
     return (c == '|' || c == '&' || c == ';' || c == '<' ||
             c == '>' || c == '(' || c == ')' || c == '\n' || c == '\0');
 }
-

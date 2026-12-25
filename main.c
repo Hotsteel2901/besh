@@ -2659,6 +2659,7 @@ int main(int argc, char **argv) {
     sh->opt_autocd = sh->opt_globstar = interactive;
     if (argc > 1 && !strncmp(argv[1], "--mode=", 7)) {
         const char *mode = argv[1] + 7;
+        sh->bash_mode = !strcmp(mode, "bash");
         int zsh = !strcmp(mode, "zsh");
         int fish = !strcmp(mode, "fish");
         int modern = !strcmp(mode, "modern");
@@ -2688,6 +2689,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         sh->job_interactive = 0;
+        sh->command_string = 1;
         set_positional(argv, argc, 3, "besh");
         int ret = execute_string(argv[2]);
         /* `set -e` must leave a non-zero status behind: unwind() only

@@ -11,7 +11,6 @@
 #include "shell.h"
 #include <ctype.h>
 #include <limits.h>
-#include <ctype.h>
 #include <locale.h>
 #include <langinfo.h>
 
@@ -125,6 +124,27 @@ static char *join_positional(void) {
 /* The latest background PID survives collection of its status. */
 static pid_t last_bg_pid(void) { return shell_get()->last_background; }
 
+/* Preserve the legacy display in modern mode. */
+static char *option_letters(Shell *sh) {
+    char flags[24];
+    int n = 0;
+    if (sh->opt_allexport) flags[n++] = 'a';
+    if (sh->opt_errexit) flags[n++] = 'e';
+    if (sh->opt_noglob) flags[n++] = 'f';
+    if (sh->bash_mode && sh->opt_hashall) flags[n++] = 'h';
+    if (sh->job_interactive) flags[n++] = 'i';
+    if (sh->opt_nounset) flags[n++] = 'u';
+    if (sh->opt_verbose) flags[n++] = 'v';
+    if (sh->opt_xtrace) flags[n++] = 'x';
+    if (sh->bash_mode && sh->opt_braceexpand) flags[n++] = 'B';
+    if (sh->opt_noclobber) flags[n++] = 'C';
+    if (sh->opt_errtrace) flags[n++] = 'E';
+    if (sh->opt_functrace) flags[n++] = 'T';
+    if (sh->bash_mode && sh->command_string) flags[n++] = 'c';
+    flags[n] = 0;
+    return sh_strdup(flags);
+}
+
 /* value of a parameter by name; *is_set is 0 when the parameter is unset */
 static char *param_get(const char *name, int *is_set) {
     Shell *sh = shell_get();
@@ -138,19 +158,7 @@ static char *param_get(const char *name, int *is_set) {
         case '?': snprintf(buf, sizeof(buf), "%d", sh->exit_status); return sh_strdup(buf);
         case '$': snprintf(buf, sizeof(buf), "%d", (int)sh->shell_pid);        return sh_strdup(buf);
         case '#': snprintf(buf, sizeof(buf), "%d", sh->npositional);  return sh_strdup(buf);
-        case '-': {   /* current option flags, bash-compatible ordering */
-            char o[24]; int k = 0;
-            if (sh->opt_errexit)   o[k++] = 'e';
-            if (sh->opt_noglob)    o[k++] = 'f';
-            if (sh->opt_allexport) o[k++] = 'a';
-            if (sh->opt_nounset)   o[k++] = 'u';
-            if (sh->opt_verbose)   o[k++] = 'v';
-            if (sh->opt_xtrace)    o[k++] = 'x';
-            if (sh->job_interactive) o[k++] = 'i';
-            if (sh->opt_noclobber) o[k++] = 'C';
-            o[k] = '\0';
-            return sh_strdup(o);
-        }
+        case '-': return option_letters(sh);
         case '!': {
             /* `${!}` reaches this one; `$!` goes through var_expand_one().
              * Both call last_bg_pid() so they cannot disagree. */
@@ -809,20 +817,9 @@ static char *var_expand_one(const char **pp) {
         *pp = p + 1;
         return sh_strdup(buf);
     }
-    if (*p == '-') {   /* $- — current option flags */
-        char o[24];
-        int k = 0;
-        if (sh->opt_errexit)     o[k++] = 'e';
-        if (sh->opt_noglob)      o[k++] = 'f';
-        if (sh->opt_allexport)   o[k++] = 'a';
-        if (sh->opt_nounset)     o[k++] = 'u';
-        if (sh->opt_verbose)     o[k++] = 'v';
-        if (sh->opt_xtrace)      o[k++] = 'x';
-        if (sh->job_interactive) o[k++] = 'i';
-        if (sh->opt_noclobber)   o[k++] = 'C';
-        o[k] = '\0';
+    if (*p == '-') {
         *pp = p + 1;
-        return sh_strdup(o);
+        return option_letters(sh);
     }
     if (*p >= '0' && *p <= '9') {
         int idx = *p - '0';
@@ -910,7 +907,7 @@ static char *command_substitute(const char *cmd) {
     int pipefd[2];
     if (pipe(pipefd) < 0) return sh_strdup("");
 
-    fflush(NULL);
+    flush_outputs();
     pid_t pid = fork();
     if (pid < 0) { close(pipefd[0]); close(pipefd[1]); return sh_strdup(""); }
 
@@ -937,7 +934,7 @@ static char *command_substitute(const char *cmd) {
          * of the `pwd` builtin, to be discarded: `$(pwd)` came back empty
          * while the same command redirected to a file worked. */
         int sub_status = execute_string(cmd);
-        fflush(NULL);
+        flush_outputs();
         _exit(sub_status);
     }
 
@@ -1417,7 +1414,7 @@ char *expand_process_sub(const char *word, int *pid) {
         child_target = STDIN_FILENO;
     }
 
-    fflush(NULL);
+    flush_outputs();
     pid_t cpid = fork();
     if (cpid < 0) {
         perror("fork");
@@ -1432,7 +1429,7 @@ char *expand_process_sub(const char *word, int *pid) {
         Shell *sh = shell_get();
         sh->job_interactive = 0;
         int rc = execute_string(inner);
-        fflush(NULL);
+        flush_outputs();
         _exit(rc);
     }
 

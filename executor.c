@@ -258,6 +258,7 @@ void job_cleanup(void) {
 }
 
 void job_notify(void) {
+    reap_background();
     Shell *sh = shell_get();
     Job *prev = NULL;
     Job *j = sh->jobs;
@@ -327,53 +328,44 @@ static int wait_for_pid(pid_t pid) {
 }
 
 /* ---- set up redirections ------------------------------------- */
-/* Feed a here-document to `wfd` from a forked writer, then close it.
- *
- * Writing the body directly would deadlock on any document larger than the
- * pipe buffer (64 KiB by default): the single-threaded shell would block in
- * write(2) with no reader on the other end yet, and the consumer — forked
- * later, or scheduled later — never gets a chance to drain it.  A pipeline
- * is the obvious case (`cat <<EOF | wc -l`), but `read x <<EOF` with a big
- * body has the same shape.
- *
- * Forking a writer keeps the shell responsive: the child blocks in
- * write(2) if it must, the parent finishes installing the descriptor, and
- * the consumer drains the pipe from its own process.  The writer is
- * detached (not waited for by the shell) because the consumer closes the
- * read end when it is done, which gives the writer SIGPIPE/EPIPE and lets
- * it exit on its own — the same lifecycle bash gives an internal writer.
- *
- * `content` is the already-expanded body; `quoted` is unused here (the
- * caller expands or not before calling) and kept for clarity at the call
- * site.  Returns 0 on success. */
-static int heredoc_feed(int wfd, const char *content) {
-    pid_t w = fork();
-    if (w < 0) {
-        /* fall back to an inline best-effort write rather than dropping
-         * the document entirely */
-        size_t clen = strlen(content), off = 0;
-        while (off < clen) {
-            ssize_t n = write(wfd, content + off, clen - off);
-            if (n < 0) { if (errno == EINTR) continue; break; }
-            off += (size_t)n;
-        }
-        return -1;
+/* A small document fits in an empty pipe. Larger ones use an anonymous
+ * temporary file so an early reader exit cannot strand a writer process. */
+static int install_document(const Redir *r, int target) {
+    char *data = r->quoted ? sh_strdup(r->heredoc ? r->heredoc : "")
+                           : expand_string(r->heredoc ? r->heredoc : "");
+    size_t len = strlen(data);
+    int rd = -1, wr = -1;
+    if (len <= 512) {
+        int fds[2];
+        if (pipe(fds) < 0) goto fail;
+        rd = fds[0];
+        wr = fds[1];
+    } else {
+        FILE *tmp = tmpfile();
+        if (!tmp) goto fail;
+        rd = wr = dup(fileno(tmp));
+        fclose(tmp);
+        if (rd < 0) goto fail;
     }
-    if (w == 0) {
-        /* writer child */
-        signal(SIGINT, SIG_DFL);
-        signal(SIGQUIT, SIG_DFL);
-        signal(SIGPIPE, SIG_DFL);
-        size_t clen = strlen(content), off = 0;
-        while (off < clen) {
-            ssize_t n = write(wfd, content + off, clen - off);
-            if (n < 0) { if (errno == EINTR) continue; break; }
-            off += (size_t)n;
-        }
-        close(wfd);
-        _exit(0);
+    for (size_t off = 0; off < len; ) {
+        ssize_t n = write(wr, data + off, len - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) goto fail;
+        off += n;
     }
+    if (rd == wr && lseek(rd, 0, SEEK_SET) < 0) goto fail;
+    if (rd != wr) close(wr);
+    wr = -1;
+    if (dup2(rd, target) < 0) goto fail;
+    if (rd != target) close(rd);
+    free(data);
     return 0;
+fail:
+    perror("besh: here-document");
+    if (wr >= 0 && wr != rd) close(wr);
+    if (rd >= 0) close(rd);
+    free(data);
+    return -1;
 }
 
 static int setup_redirections(Redir *redirs) {
@@ -445,23 +437,7 @@ static int setup_redirections(Redir *redirs) {
 
         case REDIR_HEREDOC:
         case REDIR_HEREDOC_DASH: {
-            int hpipe[2];
-            if (pipe(hpipe) < 0) { perror("pipe"); goto redir_fail; }
-            if (r->heredoc) {
-                char *content;
-                if (r->quoted)
-                    content = sh_strdup(r->heredoc);
-                else
-                    content = expand_string(r->heredoc);
-                /* hand it off to a writer process: writing inline would
-                 * block here for any body bigger than the pipe buffer
-                 * (see heredoc_feed) */
-                heredoc_feed(hpipe[1], content);
-                free(content);
-            }
-            close(hpipe[1]);
-            dup2(hpipe[0], target_fd);
-            close(hpipe[0]);
+            if (install_document(r, target_fd) < 0) goto redir_fail;
             break;
         }
 
@@ -523,6 +499,11 @@ static Function *exec_func_lookup(const char *name) {
 static int call_shell_function(Function *fn, int argc, char **argv) {
     Shell *sh = shell_get();
 
+    if (sh->function_depth >= 128) {
+        fprintf(stderr, "besh: function nesting limit exceeded\n");
+        return 1;
+    }
+    sh->function_depth++;
     char **old_pos = sh->positional;
     int old_npos = sh->npositional;
 
@@ -537,6 +518,9 @@ static int call_shell_function(Function *fn, int argc, char **argv) {
 
     scope_push();
     int ret = execute_node_internal(fn->body, NULL, NULL, 0);
+    sh->exit_status = ret;
+    event_run(EV_RETURN);
+    sh->function_depth--;
     scope_pop();
     sh->return_request = 0;
 
@@ -549,6 +533,20 @@ static int call_shell_function(Function *fn, int argc, char **argv) {
 
     sh->exit_status = ret;
     return ret;
+}
+
+void run_hook(const char *name, const char *argument) {
+    static int busy;
+    if (busy) return;
+    Function *fn = exec_func_lookup(name);
+    if (!fn) return;
+    Shell *sh = shell_get();
+    int status = sh->exit_status;
+    char *arg = (char *)argument;
+    busy = 1;
+    call_shell_function(fn, argument ? 1 : 0, &arg);
+    busy = 0;
+    if (sh->running) sh->exit_status = status;
 }
 
 static int assign_prefix_len(const char *word, int *op) {
@@ -654,19 +652,10 @@ int execute_command(ASTNode *node) {
     }
 
     /* ---- expand variables, braces and globs in all arguments ---- */
+    sh->sub_status = 0;
     int expanded_argc = node->argc;
-    char **words = sh_malloc((node->argc + 1) * sizeof(char *));
-    int *qwords = sh_malloc((node->argc + 1) * sizeof(int));
-    for (int i = 0; i < node->argc; i++) {
-        words[i] = sh_strdup(node->argv[i]);
-        qwords[i] = node->argv_quoted ? node->argv_quoted[i] : 0;
-    }
-    words[node->argc] = NULL;
-
-    char **expanded_argv = expand_words_q(words, qwords, &expanded_argc);
-    for (int i = 0; i < node->argc; i++) free(words[i]);
-    free(words);
-    free(qwords);
+    /* Expansion only borrows the AST strings and owns its result. */
+    char **expanded_argv = expand_words_q(node->argv, node->argv_quoted, &expanded_argc);
 
     /* ---- detect leading variable assignments (NAME=value ...) ---- */
     int n_assign = 0;
@@ -676,8 +665,8 @@ int execute_command(ASTNode *node) {
     int cmd_start = n_assign;  /* index of first non-assignment word */
 
     if (n_assign == expanded_argc) {
-        /* all words are assignments — set shell variables */
-        int ret = 0;
+        /* Assignment-only commands return the last substitution status. */
+        int ret = sh->sub_status;
         for (int i = 0; i < n_assign; i++) {
             int op;
             int n = assign_prefix_len(expanded_argv[i], &op);
@@ -793,38 +782,8 @@ int execute_command(ASTNode *node) {
                 break;
             case REDIR_HEREDOC:
             case REDIR_HEREDOC_DASH: {
-                /* A builtin can be fed a here-document too:
-                 *
-                 *     read line <<EOF
-                 *     hello
-                 *     EOF
-                 *
-                 * This case was previously missing, so the descriptor fell
-                 * through to `default:` and the body was silently dropped —
-                 * `read` then consumed the *shell's* stdin and set nothing.
-                 * The body is pre-expanded once (unless the delimiter was
-                 * quoted) and pushed through a pipe, exactly as the
-                 * external-command path in setup_redirections() does. */
                 if (saved_stdin < 0) saved_stdin = dup(STDIN_FILENO);
-                int hp[2];
-                if (pipe(hp) < 0) {
-                    fprintf(stderr, "besh: pipe: %s\n", strerror(errno));
-                    redir_failed = 1;
-                } else {
-                    if (r->heredoc) {
-                        char *content = r->quoted ? sh_strdup(r->heredoc)
-                                                  : expand_string(r->heredoc);
-                        /* a writer process, not an inline write: a body
-                         * larger than the pipe buffer would otherwise
-                         * block before the builtin ever reads (see
-                         * heredoc_feed) */
-                        heredoc_feed(hp[1], content);
-                        free(content);
-                    }
-                    close(hp[1]);
-                    dup2(hp[0], STDIN_FILENO);
-                    close(hp[0]);
-                }
+                if (saved_stdin < 0 || install_document(r, STDIN_FILENO) < 0) redir_failed = 1;
                 break;
             }
             case REDIR_DUPIN:
@@ -881,6 +840,7 @@ int execute_command(ASTNode *node) {
         }
 
         int ret = bf(cmd_argc, cmd_argv);
+        if (node->redirs) fflush(NULL);
 
         /* restore fds */
         if (saved_stdin >= 0)  { dup2(saved_stdin, STDIN_FILENO); close(saved_stdin); }
@@ -957,10 +917,13 @@ int execute_command(ASTNode *node) {
     }
     free(cnf_path);
 
-    /* external command — fork and exec */
+    /* Resolve in the parent so subsequent commands share cached hits. */
+    char *resolved = resolve_path(cmd_argv[0]);
+    fflush(NULL);
     pid_t pid = fork();
     if (pid < 0) {
         perror("besh: fork");
+        free(resolved);
         for (int j = 0; j < expanded_argc; j++) free(expanded_argv[j]);
         free(expanded_argv);
         return 1;
@@ -977,17 +940,12 @@ int execute_command(ASTNode *node) {
             if (setup_redirections(node->redirs) < 0) _exit(1);
         }
 
-        /* resolve command path */
-        char *path = resolve_path(cmd_argv[0]);
-        if (!path)
-            path = cmd_argv[0];
-
-        execvp(path, cmd_argv);
-
-        /* exec failed */
-        fprintf(stderr, "besh: %s: %s\n", cmd_argv[0], strerror(errno));
-        _exit(127);
+        execvp(resolved ? resolved : cmd_argv[0], cmd_argv);
+        int err = errno;
+        fprintf(stderr, "besh: %s: %s\n", cmd_argv[0], strerror(err));
+        _exit(err == ENOENT || err == ENOTDIR ? 127 : 126);
     }
+    free(resolved);
 
     /* parent */
     /* set process group for job control */
@@ -1032,7 +990,12 @@ int execute_pipeline(ASTNode *pipeline) {
         cmds[ncmds++] = cur->right;
         cur = cur->left;
     }
+    if (cur && cur->type == NODE_PIPELINE) {
+        fputs("besh: pipeline exceeds 256 commands\n", stderr);
+        return 2;
+    }
     if (cur) cmds[ncmds++] = cur;
+    fflush(NULL);
     /* reverse to original order */
     for (int i = 0; i < ncmds / 2; i++) {
         ASTNode *tmp = cmds[i];
@@ -1045,12 +1008,21 @@ int execute_pipeline(ASTNode *pipeline) {
     pid_t pids[256] = {0};
 
     for (int i = 0; i < ncmds - 1; i++) {
-        if (pipe(pipes[i]) < 0) { perror("pipe"); return 1; }
+        if (pipe(pipes[i]) < 0) {
+            perror("pipe");
+            for (int k = 0; k < i; k++) { close(pipes[k][0]); close(pipes[k][1]); }
+            return 1;
+        }
     }
 
     for (int i = 0; i < ncmds; i++) {
         pid_t pid = fork();
-        if (pid < 0) { perror("fork"); return 1; }
+        if (pid < 0) {
+            perror("fork");
+            for (int k = 0; k < ncmds-1; k++) { close(pipes[k][0]); close(pipes[k][1]); }
+            for (int k = 0; k < i; k++) { kill(pids[k], SIGKILL); wait_for_pid(pids[k]); }
+            return 1;
+        }
         if (pid == 0) {
             /* child */
             signal(SIGINT, SIG_DFL);
@@ -1094,18 +1066,14 @@ int execute_pipeline(ASTNode *pipeline) {
             if (cmds[i]->type == NODE_COMMAND && cmds[i]->argc > 0) {
                 /* expand variables / globs in the pipeline child */
                 int wc = cmds[i]->argc;
-                char **w = sh_malloc((cmds[i]->argc + 1) * sizeof(char *));
-                int *wq = sh_malloc((cmds[i]->argc + 1) * sizeof(int));
-                for (int a = 0; a < cmds[i]->argc; a++) {
-                    w[a] = sh_strdup(cmds[i]->argv[a]);
-                    wq[a] = cmds[i]->argv_quoted ? cmds[i]->argv_quoted[a] : 0;
+                char **ex = expand_words_q(cmds[i]->argv, cmds[i]->argv_quoted, &wc);
+                if (!wc || !ex[0]) _exit(0);
+                Function *fn = exec_func_lookup(ex[0]);
+                if (fn) {
+                    int rc = call_shell_function(fn, wc - 1, ex + 1);
+                    fflush(NULL);
+                    _exit(rc);
                 }
-                w[cmds[i]->argc] = NULL;
-                char **ex = expand_words_q(w, wq, &wc);
-                for (int a = 0; a < cmds[i]->argc; a++) free(w[a]);
-                free(w);
-                free(wq);
-
                 builtin_fn bf = builtin_lookup(ex[0]);
                 if (bf) {
                     int r = bf(wc, ex);
@@ -1117,8 +1085,9 @@ int execute_pipeline(ASTNode *pipeline) {
                 char *path = resolve_path(ex[0]);
                 if (!path) path = ex[0];
                 execvp(path, ex);
-                fprintf(stderr, "besh: %s: %s\n", ex[0], strerror(errno));
-                _exit(127);
+                int err = errno;
+                fprintf(stderr, "besh: %s: %s\n", ex[0], strerror(err));
+                _exit(err == ENOENT || err == ENOTDIR ? 127 : 126);
             }
 
             /* Anything that is not a simple command — a while/for/if/
@@ -1162,11 +1131,15 @@ int execute_pipeline(ASTNode *pipeline) {
         tcsetpgrp(sh->term_fd, pids[0]);
     }
 
+    var_array_clear("PIPESTATUS");
     /* wait for all children */
     int last_status = 0;
     int pipefail_status = 0;      /* last non-zero, for set -o pipefail */
     for (int i = 0; i < ncmds; i++) {
         int status = wait_for_pid(pids[i]);
+        char code[24];
+        snprintf(code, sizeof(code), "%d", status);
+        var_array_set("PIPESTATUS", i, code);
         if (i == ncmds - 1) last_status = status;
         if (status != 0) pipefail_status = status;
     }
@@ -1208,6 +1181,11 @@ static int push_compound_redirs(Redir *redirs, int *save_in, int *save_out,
         name_owned = 0;
         name = redir_resolve_name_ex(r->filename, &psub_fd, &name_owned);
         switch (r->type) {
+        case REDIR_HEREDOC:
+        case REDIR_HEREDOC_DASH:
+            if (*save_in < 0) *save_in = dup(STDIN_FILENO);
+            if (*save_in < 0 || install_document(r, STDIN_FILENO) < 0) goto crd_fail;
+            break;
         case REDIR_IN:
             if (*save_in < 0) *save_in = dup(STDIN_FILENO);
             { int fd = open(name, O_RDONLY);
@@ -1374,7 +1352,16 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
         /* handle pipe_in / pipe_out for pipeline children */
         if (pipe_in)  { dup2(*pipe_in, STDIN_FILENO); close(*pipe_in); }
         if (pipe_out) { dup2(*pipe_out, STDOUT_FILENO); close(*pipe_out); }
+        event_run(EV_DEBUG);
+        if (!sh->running) return sh->exit_status;
         ret = execute_command(node);
+        if (sh->last_single_status != ret) {
+            char code[24];
+            snprintf(code, sizeof(code), "%d", ret);
+            if (sh_getenv("PIPESTATUS[1]")) var_array_clear("PIPESTATUS");
+            var_array_set("PIPESTATUS", 0, code);
+            sh->last_single_status = ret;
+        }
         break;
     }
 
@@ -1389,7 +1376,8 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
          * travel outward: a list whose last-executed statement was exempt
          * is itself exempt.  Only a genuinely failing statement that is
          * NOT exempt leaves `exit_request` set for us to honour. */
-        execute_node_internal(node->left, NULL, NULL, async);
+        ret = execute_node_internal(node->left, NULL, NULL, async);
+        if (!sh->running) return sh->exit_status;
         int left_exempt = sh->last_exempt;
         sh->last_exempt = 0;          /* will be re-set by the right side */
         if (sh->break_request || sh->continue_request || sh->return_request)
@@ -1406,37 +1394,21 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
 
     case NODE_AND:
     case NODE_OR: {
-        /* Both operands sit "in a condition", and so does the node itself:
-         * bash does not apply errexit to a command that is part of an
-         * && / || list — neither operand nor the list's own result.  The
-         * counter therefore stays raised across the whole node. */
-        int is_and = (node->type == NODE_AND);
         sh->in_condition++;
         ret = execute_node_internal(node->left, NULL, NULL, async);
-        int left_status = ret;
-        if (!sh->return_request &&
-            (( is_and && ret == 0) || (!is_and && ret != 0))) {
-            ret = execute_node_internal(node->right, NULL, NULL, async);
-        }
         sh->in_condition--;
-        if (sh->opt_errexit) sh->exit_request = 0;
-        exempt_errexit = 1;
-        sh->last_exempt = 1;
-        /* bash nuance: the operands of an && / || list are exempt from
-         * errexit, but the list's own failing status still counts when it
-         * is the LAST statement.  The status is exempt only when the
-         * short-circuit itself decided it — i.e. `false && x` (left failed,
-         * right never ran) stays quiet, while `true && false` (right ran
-         * and failed) aborts under set -e. */
-        if (ret != 0) {
-            int decided_by_short_circuit =
-                is_and ? (left_status != 0) : (left_status == 0);
-            if (!decided_by_short_circuit) sh->last_exempt = 0;
+        if (sh->running && !sh->return_request &&
+            ((node->type == NODE_AND) == (ret == 0))) {
+            ret = execute_node_internal(node->right, NULL, NULL, async);
+            exempt_errexit = sh->last_exempt;
+        } else {
+            exempt_errexit = sh->last_exempt = 1;
         }
         break;
     }
 
     case NODE_BG: {
+        fflush(NULL);
         pid_t pid = fork();
         if (pid < 0) {
             perror("besh: fork");
@@ -1471,6 +1443,7 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
                     strncat(cmdstr, node->left->argv[i], 1000 - strlen(cmdstr));
                 }
             }
+            sh->last_background = pid;
             job_add(pid, pids, 1, cmdstr);
             /* The `[1] 12345` line is an *interactive* convenience: bash
              * only prints it when job control is on, so a script's stderr
@@ -1591,7 +1564,7 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
         for (int i = 0; i < nitems; i++) {
             sh_setenv(var_name, items[i], 0);
             ret = execute_node_internal(node->body, NULL, NULL, 0);
-            if (sh->return_request) break;
+            if (!sh->running || sh->exit_request || sh->return_request) break;
             if (sh->break_request) {
                 sh->break_request = 0;
                 break;
@@ -1616,12 +1589,12 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
             sh->in_condition++;      /* suppress errexit while testing */
             int cond_ret = execute_node_internal(node->cond, NULL, NULL, 0);
             sh->in_condition--;
-            if (sh->return_request) break;
+            if (!sh->running || sh->exit_request || sh->return_request) break;
             if (is_until) { if (cond_ret == 0) break; }
             else          { if (cond_ret != 0) break; }
             if (sh->exit_request) break;
             ret = execute_node_internal(node->body, NULL, NULL, 0);
-            if (sh->return_request) break;
+            if (!sh->running || sh->exit_request || sh->return_request) break;
             if (sh->exit_request) break;
             if (sh->break_request) {
                 sh->break_request = 0;
@@ -1704,9 +1677,14 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
 
     /* undo compound-command redirections before the status propagates, so
      * a following statement writes to the shell's own stdout again */
+    if (cr_active) fflush(NULL);
     if (cr_active) pop_compound_redirs(cr_in, cr_out, cr_err);
 
     sh->exit_status = ret;
+
+    if (ret && sh->running && !sh->in_condition && !sh->return_request &&
+        (node->type == NODE_COMMAND || node->type == NODE_PIPELINE))
+        event_run(EV_ERR);
 
     /* ---- errexit (set -e) -------------------------------------------
      * bash does NOT trigger this when the failing command is part of a

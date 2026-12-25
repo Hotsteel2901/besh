@@ -370,6 +370,7 @@ static Redir *parse_redirection(Lexer *l) {
         r->src_fd = STDERR_FILENO;
         break;
     }
+    case TOK_HERESTRING:
     case TOK_DLESS:
         r->type = REDIR_HEREDOC;
         r->src_fd = (fd_num >= 0) ? fd_num : STDIN_FILENO;
@@ -386,7 +387,19 @@ static Redir *parse_redirection(Lexer *l) {
     lexer_next(l);  /* skip operator */
 
     /* get the filename or heredoc delimiter */
-    if (tok == TOK_DLESS || tok == TOK_DLESSDASH) {
+    if (tok == TOK_HERESTRING) {
+        r->filename = sh_strdup("");
+        if (l->token_type != TOK_WORD) {
+            l->syntax_error = 1;
+            fprintf(stderr, "besh: expected word after <<<\n");
+        } else {
+            size_t len = strlen(l->token_text);
+            r->heredoc = sh_malloc(len + 2);
+            memcpy(r->heredoc, l->token_text, len);
+            strcpy(r->heredoc + len, "\n");
+            lexer_next(l);
+        }
+    } else if (tok == TOK_DLESS || tok == TOK_DLESSDASH) {
         /* next token is the delimiter */
         if (l->token_type != TOK_WORD) {
             fprintf(stderr, "besh: parse error: expected here-document delimiter\n");
@@ -423,6 +436,7 @@ static Redir *parse_redirection(Lexer *l) {
         /* normal redirection — next token is filename */
         if (l->token_type != TOK_WORD) {
             fprintf(stderr, "besh: parse error: expected filename after redirection\n");
+            l->syntax_error = 1;
             r->filename = sh_strdup("/dev/null");
         } else if (l->token_text[0] == '\002' || l->token_text[0] == '\003') {
             /* process substitution used as the redirection target:
@@ -457,7 +471,7 @@ static ASTNode *parse_simple_command(Lexer *l) {
             l->token_type == TOK_ERRREDIR || l->token_type == TOK_ERRAPPEND ||
             l->token_type == TOK_ERRDUP ||
             l->token_type == TOK_BOTHREDIR ||
-            l->token_type == TOK_DLESS || l->token_type == TOK_DLESSDASH) {
+            l->token_type == TOK_HERESTRING || l->token_type == TOK_DLESS || l->token_type == TOK_DLESSDASH) {
 
             Redir *r = parse_redirection(l);
             if (r) {
@@ -567,7 +581,7 @@ static void parse_compound_redirs(Lexer *l, ASTNode *node) {
            l->token_type == TOK_ERRREDIR || l->token_type == TOK_ERRAPPEND ||
             l->token_type == TOK_ERRDUP ||
            l->token_type == TOK_BOTHREDIR ||
-           l->token_type == TOK_DLESS || l->token_type == TOK_DLESSDASH) {
+           l->token_type == TOK_HERESTRING || l->token_type == TOK_DLESS || l->token_type == TOK_DLESSDASH) {
 
         Redir *r = parse_redirection(l);
         if (!r) break;

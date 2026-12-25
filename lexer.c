@@ -6,13 +6,14 @@
  *  backslash escapes, and here-documents.
  * ================================================================ */
 
-#include "shell.h"
+#include "lexer.h"
 
 Lexer *lexer_new(const char *input) {
     Lexer *l = sh_malloc(sizeof(Lexer));
     l->input = input;
     l->pos = 0;
     l->len = strlen(input);
+    l->quiet = 0;
     l->lineno = 1;
     l->token_type = 0;
     l->token_text = NULL;
@@ -199,7 +200,7 @@ static int lex_process_sub(Lexer *l, char **buf, int *blen, int *bcap) {
         i++;
     }
     if (depth != 0) {                 /* unterminated — treat as plain text */
-        fprintf(stderr, "besh: unterminated process substitution\n");
+        if (!l->quiet) fprintf(stderr, "besh: unterminated process substitution\n");
         return 0;
     }
 
@@ -307,7 +308,7 @@ static char *read_single_quoted(Lexer *l) {
     }
     if (l->pos < l->len) l->pos++;  /* skip closing ' */
     else {
-        fprintf(stderr, "besh: unterminated single-quoted string\n");
+        if (!l->quiet) fprintf(stderr, "besh: unterminated single-quoted string\n");
         l->syntax_error = 1;
     }
     buf[blen] = '\0';
@@ -439,7 +440,7 @@ static char *read_double_quoted(Lexer *l) {
     }
     buf[blen] = '\0';
     if (!closed) {
-        fprintf(stderr, "besh: unterminated double-quoted string\n");
+        if (!l->quiet) fprintf(stderr, "besh: unterminated double-quoted string\n");
         l->syntax_error = 1;
     }
     return buf;
@@ -455,6 +456,44 @@ static char *read_word(Lexer *l) {
         char c = l->input[l->pos];
 
         /* whitespace ends word */
+        /* ANSI-C quotes are decoded here, before parameter expansion. */
+        if (c == '$' && l->input[l->pos+1] == 39) {
+            l->pos += 2;
+            l->token_quoted = 1;
+            int nul = 0;
+            while (l->pos < l->len && l->input[l->pos] != 39) {
+                int v = (unsigned char)l->input[l->pos++];
+                if (v == '\\' && l->pos < l->len) {
+                    v = (unsigned char)l->input[l->pos++];
+                    const char *esc = "abefnrtvE";
+                    const char *p = strchr(esc, v);
+                    if (p) v = "\a\b\033\f\n\r\t\v\033"[p-esc];
+                    else if (v == 'x' || (v >= '0' && v <= '7')) {
+                        int radix = v == 'x' ? 16 : 8;
+                        if (radix == 8) l->pos--;
+                        int code = 0, digits = 0;
+                        while (digits < (radix == 8 ? 3 : 2) && l->pos < l->len) {
+                            int ch = l->input[l->pos];
+                            int d = ch >= '0' && ch <= '9' ? ch-'0' :
+                                    ch >= 'a' && ch <= 'f' ? ch-'a'+10 :
+                                    ch >= 'A' && ch <= 'F' ? ch-'A'+10 : 16;
+                            if (d >= radix) break;
+                            code = code * radix + d;
+                            digits++;
+                            l->pos++;
+                        }
+                        if (digits) v = code & 255;
+                        else if (!nul) lex_append(&buf, &blen, &bcap, '\\');
+                    } else if (!nul && v != 39 && v != '"' && v != '\\' && v != '?')
+                        lex_append(&buf, &blen, &bcap, '\\');
+                }
+                if (!v) nul = 1;
+                if (!nul) lex_append(&buf, &blen, &bcap, v);
+            }
+            if (l->pos < l->len) l->pos++;
+            else { l->syntax_error = 1; if (!l->quiet) fprintf(stderr, "besh: unterminated ANSI-C quote\n"); }
+            continue;
+        }
         if (c == ' ' || c == '\t' || c == '\n') break;
 
         /* handle $(...) and $((...)) before the special-char check,
@@ -624,7 +663,7 @@ char *lexer_heredoc_ex(Lexer *l, const char *delim, int strip_tabs,
 
     /* EOF reached without delimiter */
     buf[blen] = '\0';
-    fprintf(stderr, "besh: warning: here-document at line %d delimited by "
+    if (!l->quiet) fprintf(stderr, "besh: warning: here-document at line %d delimited by "
             "end-of-file (wanted `%s')\n", l->lineno, delim);
     return buf;
 }
@@ -670,7 +709,7 @@ static void lex_double_bracket(Lexer *l) {
         int skipped_blanks = (probe > l->pos);
 
         if (probe >= l->len) {
-            fprintf(stderr, "besh: [[: missing `]]'\n");
+            if (!l->quiet) fprintf(stderr, "besh: [[: missing `]]'\n");
             break;
         }
         if (l->input[probe] == '\n') { l->pos = probe + 1; l->lineno++; continue; }
@@ -931,6 +970,11 @@ int lexer_next(Lexer *l) {
                 l->token_type = TOK_DLESSDASH;
                 l->token_text = sh_strdup("<<-");
                 return TOK_DLESSDASH;
+            }
+            if (l->pos < l->len && l->input[l->pos] == '<') {
+                l->pos++;
+                l->token_text = sh_strdup("<<<");
+                return l->token_type = TOK_HERESTRING;
             }
             l->token_type = TOK_DLESS;
             l->token_text = sh_strdup("<<");

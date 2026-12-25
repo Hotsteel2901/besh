@@ -19,3 +19,4 @@ core.*
 *.core
 *.swp
 *~
+fuzz-lexer

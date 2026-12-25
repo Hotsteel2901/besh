@@ -40,7 +40,7 @@
 #define MAX_ALIASES      512
 #define MAX_VARS        1024
 #define MAX_FUNCTIONS    256
-#define HEREDOC_BUF     4096
+
 #define TAB_WIDTH          8
 
 #ifndef HOST_NAME_MAX
@@ -50,31 +50,7 @@
 /* -------------------------------------------------------------------
  *  Token types — produced by the lexer
  * ------------------------------------------------------------------- */
-typedef enum {
-    TOK_WORD = 256,       /* plain word / identifier           */
-    TOK_PIPE,             /* |                                  */
-    TOK_AND,              /* &&                                 */
-    TOK_OR,               /* ||                                 */
-    TOK_SEMI,             /* ;                                  */
-    TOK_DSEMI,            /* ;; (case separator)               */
-    TOK_BG,               /* & (background)                     */
-    TOK_LREDIR,           /* <                                  */
-    TOK_RREDIR,           /* >                                  */
-    TOK_APPEND,           /* >>                                 */
-    TOK_RREDIR2,          /* >|  (force overwrite, noclobber)  */
-    TOK_ERRREDIR,         /* 2>                                 */
-    TOK_ERRAPPEND,        /* 2>>                                */
-    TOK_ERRDUP,           /* 2>&  (dup fd onto stderr)          */
-    TOK_BOTHREDIR,        /* &>  or  >&  (stdout+stderr)       */
-    TOK_LPAREN,           /* (                                  */
-    TOK_RPAREN,           /* )                                  */
-    TOK_LBRACE,           /* {  (brace group)                   */
-    TOK_RBRACE,           /* }                                  */
-    TOK_DLESS,            /* <<  (here-document)                */
-    TOK_DLESSDASH,        /* <<- (here-doc strip leading tabs)  */
-    TOK_NEWLINE,          /* logical newline                    */
-    TOK_EOF,              /* end of input                       */
-} TokenType;
+#include "lexer.h"
 
 /* -------------------------------------------------------------------
  *  AST node types
@@ -248,6 +224,7 @@ typedef struct CompSpec {
     char            *wordlist;  /* -W 'list'                          */
     char            *func;      /* -F funcname                        */
     char            *action;    /* -A type (command/builtin/file/...) */
+    int nospace, fallback;
     struct CompSpec *next;
 } CompSpec;
 
@@ -312,7 +289,7 @@ typedef struct Shell {
      * getpid() with its *own* pid, so `$$` used to change value between
      * lines and a script could write `foo.$$` and then fail to find it.
      * bash makes `$$` constant for the life of the shell. */
-    pid_t        shell_pid;
+    pid_t        shell_pid, last_background;
 
     /* terminal */
     int          term_fd;
@@ -338,6 +315,10 @@ typedef struct Shell {
     int          opt_syntaxhighlight; /* fish: colored input      */
     int          opt_histignoredups;  /* skip duplicate history   */
     int          opt_errexit;    /* set -e: exit on failed command */
+    int          last_single_status, sub_status, opt_inherit_errexit;
+    int          opt_braceexpand, opt_hashall, opt_nullglob, opt_dotglob;
+    int          opt_errtrace, opt_functrace, function_depth;
+    char        *events[4];
     int          opt_nounset;    /* set -u: error on unset variable */
     int          opt_pipefail;   /* set -o pipefail: pipeline status */
     int          in_condition;   /* >0 while evaluating if/while/until
@@ -407,7 +388,22 @@ typedef struct Shell {
  *  Globa state accessor
  * ------------------------------------------------------------------- */
 Shell *shell_get(void);
-void   shell_init(void);
+void   shell_init(int interactive);
+void editor_defaults(void);
+void run_hook(const char *name, const char *argument);
+enum Event { EV_EXIT, EV_ERR, EV_DEBUG, EV_RETURN };
+int event_index(const char *name);
+void event_print(int index);
+void event_run(enum Event index);
+int shell_finish(int status);
+int builtin_hash(int argc, char **argv);
+void hash_reset(void);
+int builtin_mapfile(int argc, char **argv);
+int builtin_eval(int argc, char **argv);
+int utf8_width(const char *s, int len);
+int utf8_next_index(const char *s, int len, int pos);
+int utf8_prev_index(const char *s, int pos);
+void reap_background(void);
 void   shell_destroy(void);
 /* Bail out of a fatal, non-recoverable error the way bash does — but tear
  * the shell down first, so the terminal mode is restored and history is
@@ -432,34 +428,7 @@ void        sigint_handler(int sig);
 /* -------------------------------------------------------------------
  *  lexer.c
  * ------------------------------------------------------------------- */
-typedef struct {
-    const char *input;
-    int         pos;
-    int         len;
-    int         lineno;
-    int         token_type;
-    char       *token_text;
-    int         token_quoted;    /* 1 if token came from quotes   */
-    int         token_escaped;   /* 1 if token contained a backslash escape.
-                                  * Used for here-document delimiters, where
-                                  * bash treats `<<\EOF` like `<<'EOF'`
-                                  * (quote removal, no body expansion). */
-    int         token_fd;        /* fd number for `N>`/`N<` tokens,
-                                  * -1 when the token carried none  */
-    int         syntax_error;    /* 1 after an unterminated quote (or a
-                                  * similar tokeniser-level error).  bash
-                                  * aborts the whole line/script with
-                                  * status 2 in that case, so the driver
-                                  * checks this and stops rather than
-                                  * executing a mangled command. */
-} Lexer;
 
-Lexer *lexer_new(const char *input);
-void   lexer_free(Lexer *l);
-int    lexer_next(Lexer *l);     /* returns token type            */
-char  *lexer_heredoc(Lexer *l, const char *delim, int strip_tabs);
-char  *lexer_heredoc_ex(Lexer *l, const char *delim, int strip_tabs,
-                        int line_consumed);
 
 /* -------------------------------------------------------------------
  *  parser.c

@@ -61,6 +61,7 @@ int cd_to(const char *dir) {
 
     sh_setenv("OLDPWD", oldpwd, 1);
     sh_setenv("PWD", newpwd, 1);
+    if (isatty(STDIN_FILENO) || !strcmp(sh_getenv("BESH_MODE") ? sh_getenv("BESH_MODE") : "", "zsh")) run_hook("chpwd", NULL);
     return 0;
 }
 
@@ -685,6 +686,13 @@ static OptionEntry option_table[] = {
     {"noglob",          offsetof(Shell, opt_noglob)},
     {"errexit",         offsetof(Shell, opt_errexit)},
     {"nounset",         offsetof(Shell, opt_nounset)},
+    {"inherit_errexit", offsetof(Shell, opt_inherit_errexit)},
+    {"braceexpand", offsetof(Shell, opt_braceexpand)},
+    {"hashall", offsetof(Shell, opt_hashall)},
+    {"errtrace", offsetof(Shell, opt_errtrace)},
+    {"functrace", offsetof(Shell, opt_functrace)},
+    {"nullglob", offsetof(Shell, opt_nullglob)},
+    {"dotglob", offsetof(Shell, opt_dotglob)},
     {"pipefail",        offsetof(Shell, opt_pipefail)},
     {NULL, 0}
 };
@@ -707,6 +715,38 @@ static void options_print(void) {
         else
             printf("unsetopt %s\n", option_table[i].name);
     }
+}
+
+static int builtin_shopt(int argc, char **argv) {
+    const char *names[] = {"autocd", "globstar", "nullglob", "dotglob", "inherit_errexit", NULL};
+    int set = -1, quiet = 0, i = 1, rc = 0;
+    for (; i < argc && argv[i][0] == '-'; i++) {
+        if (!strcmp(argv[i], "-s")) set = 1;
+        else if (!strcmp(argv[i], "-u")) set = 0;
+        else if (!strcmp(argv[i], "-q")) quiet = 1;
+        else return 2;
+    }
+    int all = i == argc;
+    for (int j = 0; all ? names[j] != NULL : i < argc; j++) {
+        const char *name = all ? names[j] : argv[i++];
+        int k = 0;
+        while (names[k] && strcmp(name, names[k])) k++;
+        if (!names[k]) { fprintf(stderr, "besh: shopt: invalid option: %s\n", name); rc = 1; continue; }
+        int *flag = option_flag(name);
+        if (!all && set >= 0) *flag = set;
+        else {
+            if (!quiet && (set < 0 || *flag == set)) printf("%s\t%s\n", name, *flag ? "on" : "off");
+            if (!all && !*flag) rc = 1;
+        }
+    }
+    return rc;
+}
+
+static int builtin_dispatch(int argc, char **argv) {
+    if (argc == 1) return 0;
+    builtin_fn fn = builtin_lookup(argv[1]);
+    if (!fn) { fprintf(stderr, "besh: builtin: %s: not a builtin\n", argv[1]); return 1; }
+    return fn(argc-1, argv+1);
 }
 
 int builtin_setopt(int argc, char **argv) {
@@ -1882,7 +1922,7 @@ int builtin_complete(int argc, char **argv) {
     const char *wordlist = NULL, *func = NULL, *action = NULL;
     char *cmds[256];
     int ncmd = 0;
-    int print = 0, remove = 0;
+    int print = 0, remove = 0, nospace = 0, fallback = 0;
 
     int i = 1;
     while (i < argc) {
@@ -1891,9 +1931,15 @@ int builtin_complete(int argc, char **argv) {
         if (strcmp(argv[i], "-W") == 0 && i + 1 < argc) { wordlist = argv[++i]; i++; continue; }
         if (strcmp(argv[i], "-F") == 0 && i + 1 < argc) { func = argv[++i]; i++; continue; }
         if (strcmp(argv[i], "-A") == 0 && i + 1 < argc) { action = argv[++i]; i++; continue; }
-        if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "-G") == 0 ||
-             strcmp(argv[i], "-P") == 0 || strcmp(argv[i], "-S") == 0 ||
-             strcmp(argv[i], "-X") == 0) && i + 1 < argc) { i += 2; continue; }
+        if (!strcmp(argv[i], "-o") && i+1 < argc) {
+            const char *opt = argv[i+1];
+            if (!strcmp(opt, "nospace")) nospace = 1;
+            else if (!strcmp(opt, "default")) fallback = 1;
+            else { fprintf(stderr, "besh: complete: unsupported option: %s\n", opt); return 2; }
+            i += 2;
+            continue;
+        }
+        if (argv[i][0] == '-' && strcmp(argv[i], "--")) return 2;
         if (strcmp(argv[i], "--") == 0) { i++; break; }
         break;
     }
@@ -1902,7 +1948,12 @@ int builtin_complete(int argc, char **argv) {
 
     if (print) {
         for (CompSpec *c = sh->compspecs; c; c = c->next) {
+            int selected = !ncmd;
+            for (int k = 0; k < ncmd; k++) if (!strcmp(cmds[k], c->name)) selected = 1;
+            if (!selected) continue;
             printf("complete");
+            if (c->nospace) printf(" -o nospace");
+            if (c->fallback) printf(" -o default");
             if (c->wordlist) printf(" -W '%s'", c->wordlist);
             if (c->func)     printf(" -F %s", c->func);
             if (c->action)   printf(" -A %s", c->action);
@@ -1923,8 +1974,12 @@ int builtin_complete(int argc, char **argv) {
         return 1;
     }
 
-    for (int k = 0; k < ncmd; k++)
+    for (int k = 0; k < ncmd; k++) {
         compspec_add(cmds[k], wordlist, func, action);
+        CompSpec *c = compspec_find(cmds[k]);
+        c->nospace = nospace;
+        c->fallback = fallback;
+    }
     return 0;
 }
 
@@ -1971,13 +2026,24 @@ int builtin_set(int argc, char **argv) {
         if (strcmp(argv[i], "+u") == 0) { sh->opt_nounset = 0; continue; }
         /* combined single-letter flags such as `set -eu` / `set +eu` */
         if ((argv[i][0] == '-' || argv[i][0] == '+') && argv[i][1] &&
-            argv[i][1] != '-' && strlen(argv[i]) > 2) {
+            argv[i][1] != '-' && strcmp(argv[i]+1, "o")) {
             int val = (argv[i][0] == '-');
             int handled = 1;
             for (int k = 1; argv[i][k]; k++) {
                 switch (argv[i][k]) {
                 case 'e': sh->opt_errexit = val; break;
                 case 'u': sh->opt_nounset = val; break;
+                case 'm':
+                    if (val && !isatty(STDIN_FILENO)) {
+                        fputs("besh: set: no controlling terminal\n", stderr);
+                        return 1;
+                    }
+                    sh->job_interactive = val;
+                    break;
+                case 'B': sh->opt_braceexpand = val; break;
+                case 'h': sh->opt_hashall = val; break;
+                case 'E': sh->opt_errtrace = val; break;
+                case 'T': sh->opt_functrace = val; break;
                 case 'x': sh->opt_xtrace  = val; break;
                 case 'v': sh->opt_verbose = val; break;
                 case 'f': sh->opt_noglob  = val; break;
@@ -1990,6 +2056,7 @@ int builtin_set(int argc, char **argv) {
                 }
             }
             if (handled) continue;
+            return 2;
         }
         /* zsh-style: set -o name / set +o name */
         if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "+o") == 0) {
@@ -1997,7 +2064,7 @@ int builtin_set(int argc, char **argv) {
             if (i + 1 < argc) {
                 int *p = option_flag(argv[++i]);
                 if (p) *p = val;
-                else fprintf(stderr, "besh: set: unknown option: %s\n", argv[i]);
+                else { fprintf(stderr, "besh: set: unknown option: %s\n", argv[i]); return 2; }
             } else {
                 options_print();
             }
@@ -2274,7 +2341,7 @@ typedef struct {
     char **toks;
     int   *quoted;      /* parallel to toks: 1 if the token was quoted */
     int    n;
-    int    pos;
+    int    pos, invalid;
 } DBTok;
 
 static int db_peek(DBTok *t) { return t->pos < t->n ? 1 : 0; }
@@ -2312,10 +2379,22 @@ static int db_num_cmp(const char *l, const char *r, const char *op) {
 }
 
 /* [[ left =~ regex ]] — POSIX ERE via the system regex engine */
-static int db_regex_match(const char *str, const char *pat) {
+static int db_regex_match(DBTok *t, const char *str, const char *pat) {
     regex_t re;
-    if (regcomp(&re, pat, REG_EXTENDED) != 0) return 0;
-    int ok = (regexec(&re, str, 0, NULL, 0) == 0);
+    if (regcomp(&re, pat, REG_EXTENDED) != 0) { t->invalid = 1; return 0; }
+    size_t n = re.re_nsub + 1;
+    regmatch_t *matches = sh_malloc(n * sizeof(*matches));
+    int ok = regexec(&re, str, n, matches, 0) == 0;
+    var_array_clear("BASH_REMATCH");
+    var_set_array_attr("BASH_REMATCH", 1);
+    for (size_t i = 0; ok && i < n; i++) {
+        regmatch_t m = matches[i];
+        char *capture = m.rm_so < 0 ? sh_strdup("") :
+                        sh_strndup(str + m.rm_so, m.rm_eo - m.rm_so);
+        var_array_set("BASH_REMATCH", i, capture);
+        free(capture);
+    }
+    free(matches);
     regfree(&re);
     return ok;
 }
@@ -2399,7 +2478,7 @@ static int db_primary(DBTok *t) {
             else if (strcmp(op, "!=") == 0)
                 r = !sh_pattern_match(lexp, rexp);
             else if (strcmp(op, "=~") == 0)
-                r = db_regex_match(lexp, rexp);
+                r = db_regex_match(t, lexp, rexp);
             else if (strcmp(op, "<") == 0)  r = strcmp(lexp, rexp) <  0;
             else if (strcmp(op, ">") == 0)  r = strcmp(lexp, rexp) >  0;
             else if (strcmp(op, "-nt") == 0 || strcmp(op, "-ot") == 0 ||
@@ -2504,13 +2583,14 @@ static int db_evaluate(const char *cond) {
     int   *tq   = NULL;
     int n = db_tokenize(cond, &toks, &tq);
     if (n == 0) { free(toks); free(tq); return 1; }   /* `[[ ]]` is false */
-    DBTok t = { toks, tq, n, 0 };
+    DBTok t = { toks, tq, n, 0, 0 };
     int r = db_expr(&t);
     /* leftover tokens mean a syntax error: bash reports and returns 2 */
     int leftover = (t.pos < t.n);
     for (int i = 0; i < n; i++) free(toks[i]);
     free(toks);
     free(tq);
+    if (t.invalid) return 2;
     if (leftover) {
         fprintf(stderr, "besh: [[: syntax error near `%s'\n", cond);
         return 2;
@@ -2756,10 +2836,7 @@ int builtin_times(int argc, char **argv) {
  *  The action runs at a safe point (between commands), not inside the
  *  signal handler — see trap_handler() in main.c.
  *
- *  Limitations kept deliberately: EXIT/ERR/DEBUG/RETURN pseudo-signals
- *  are not implemented, so `trap 'x' EXIT` reports an error rather than
- *  silently doing nothing (silence was the old behaviour and it hid real
- *  bugs).  SIGKILL/SIGSTOP cannot be caught and are rejected like bash's.
+ *  Synthetic events are dispatched in runtime.c. KILL and STOP cannot be caught.
  * ================================================================ */
 static const char *trap_sig_name(int sig) {
     switch (sig) {
@@ -2797,6 +2874,7 @@ int builtin_trap(int argc, char **argv) {
 
     if (argc == 1) {
         /* list installed traps; bash prints them as `trap -- 'action' SIG` */
+        for (int i = 0; i < 4; i++) event_print(i);
         int any = 0;
         for (int s = 1; s < NSIG; s++) {
             const char *a = trap_get(s);
@@ -2820,6 +2898,7 @@ int builtin_trap(int argc, char **argv) {
     if (strcmp(argv[1], "-p") == 0) {
         print_only = 1;
         if (argc == 2) {                  /* `trap -p` lists everything */
+            for (int i = 0; i < 4; i++) event_print(i);
             for (int s = 1; s < NSIG; s++) {
                 const char *a = trap_get(s);
                 const char *nm = trap_sig_name(s);
@@ -2848,16 +2927,14 @@ int builtin_trap(int argc, char **argv) {
 
     int status = 0;
     for (; rest < argc; rest++) {
-        /* The pseudo-signals bash also accepts here.  They are not
-         * implemented, and pretending otherwise is worse than saying so:
-         * `trap 'cleanup' EXIT` used to be accepted silently and then
-         * never run, so a script's cleanup step just vanished. */
-        if (strcmp(argv[rest], "EXIT") == 0 || strcmp(argv[rest], "SIGEXIT") == 0 ||
-            strcmp(argv[rest], "ERR") == 0 || strcmp(argv[rest], "DEBUG") == 0 ||
-            strcmp(argv[rest], "RETURN") == 0) {
-            fprintf(stderr, "besh: trap: %s: this pseudo-signal is not supported\n",
-                    argv[rest]);
-            status = 1;
+        int event = event_index(argv[rest]);
+        if (event >= 0) {
+            if (print_only) event_print(event);
+            else {
+                char **slot = &shell_get()->events[event];
+                free(*slot);
+                *slot = action ? sh_strdup(action) : NULL;
+            }
             continue;
         }
         int sig = trap_signal_number(argv[rest]);
@@ -3041,6 +3118,12 @@ typedef struct {
 } BuiltinEntry;
 
 static const BuiltinEntry builtins[] = {
+    {"hash", builtin_hash},
+    {"eval", builtin_eval},
+    {"builtin", builtin_dispatch},
+    {"shopt", builtin_shopt},
+    {"mapfile", builtin_mapfile},
+    {"readarray", builtin_mapfile},
     {"cd",      builtin_cd},
     {"echo",    builtin_echo},
     {"export",  builtin_export},

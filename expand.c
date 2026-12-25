@@ -10,6 +10,8 @@
 
 #include "shell.h"
 #include <ctype.h>
+#include <limits.h>
+#include <ctype.h>
 #include <locale.h>
 #include <langinfo.h>
 
@@ -120,18 +122,8 @@ static char *join_positional(void) {
     return r;
 }
 
-/* The pid `$!` / `${!}` must report: the most recent background job that
- * still has a live process.  job_add() pushes at the head, so the first
- * usable entry wins.  Kept in one place because the two spellings are
- * expanded by two different functions and used to drift apart. */
-static pid_t last_bg_pid(void) {
-    Shell *sh = shell_get();
-    for (Job *j = sh->jobs; j; j = j->next) {
-        for (int k = j->npids - 1; k >= 0; k--)
-            if (j->pids[k] > 0) return j->pids[k];
-    }
-    return 0;
-}
+/* The latest background PID survives collection of its status. */
+static pid_t last_bg_pid(void) { return shell_get()->last_background; }
 
 /* value of a parameter by name; *is_set is 0 when the parameter is unset */
 static char *param_get(const char *name, int *is_set) {
@@ -918,6 +910,7 @@ static char *command_substitute(const char *cmd) {
     int pipefd[2];
     if (pipe(pipefd) < 0) return sh_strdup("");
 
+    fflush(NULL);
     pid_t pid = fork();
     if (pid < 0) { close(pipefd[0]); close(pipefd[1]); return sh_strdup(""); }
 
@@ -932,6 +925,8 @@ static char *command_substitute(const char *cmd) {
         signal(SIGCHLD, SIG_DFL);
         /* avoid reaping parent jobs in the child */
         Shell *sh = shell_get();
+        if (!sh->opt_inherit_errexit) sh->opt_errexit = 0;
+        if (!sh->opt_errtrace) { free(sh->events[EV_ERR]); sh->events[EV_ERR] = NULL; }
         sh->jobs = NULL;
         sh->njob = 0;
         sh->job_interactive = 0;
@@ -949,7 +944,7 @@ static char *command_substitute(const char *cmd) {
     /* parent */
     close(pipefd[1]);
     char *result = sh_malloc(256);
-    int rlen = 0, rcap = 256;
+    size_t rlen = 0, rcap = 256;
     char rbuf[4096];
     ssize_t n;
     /* read() returns -1/EINTR when a signal (SIGCHLD, SIGWINCH, a trap)
@@ -970,8 +965,10 @@ static char *command_substitute(const char *cmd) {
     result[rlen] = '\0';
 
     int status;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
-        ;   /* a signal must not leave the child unreaped */
+    pid_t w;
+    do { w = waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
+    shell_get()->sub_status = w < 0 ? 1 : WIFSIGNALED(status)
+                            ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
 
     /* strip trailing newlines */
     while (rlen > 0 && result[rlen-1] == '\n') result[--rlen] = '\0';
@@ -1000,7 +997,7 @@ static long arith_primary(const char **p) {
         if (**p == ')') (*p)++;
         return v;
     }
-    if (**p == '-') { (*p)++; return -arith_primary(p); }
+    if (**p == '-') { (*p)++; return (long)(0UL - (unsigned long)arith_primary(p)); }
     if (**p == '+') { (*p)++; return  arith_primary(p); }
     if (**p == '!') { (*p)++; return !arith_primary(p); }
     if (**p == '~') { (*p)++; return ~arith_primary(p); }
@@ -1040,10 +1037,13 @@ static long arith_pow(const char **p) {
     if ((*p)[0] == '*' && (*p)[1] == '*') {
         *p += 2;
         long e = arith_pow(p);            /* right associative */
-        long r = 1;
         if (e < 0) return 0;
-        for (long i = 0; i < e; i++) r *= v;
-        return r;
+        unsigned long r = 1, base = (unsigned long)v;
+        for (; e; e >>= 1) {
+            if (e & 1) r *= base;
+            base *= base;
+        }
+        return (long)r;
     }
     return v;
 }
@@ -1052,8 +1052,8 @@ static long arith_mul(const char **p) {
     long v = arith_pow(p);
     for (;;) {
         arith_skip(p);
-        if      (**p == '*') { (*p)++; v *= arith_pow(p); }
-        else if (**p == '/') { (*p)++; long r = arith_pow(p); v = (r && r != -1) ? v / r : 0; }
+        if      (**p == '*') { (*p)++; v = (long)((unsigned long)v * (unsigned long)arith_pow(p)); }
+        else if (**p == '/') { (*p)++; long r = arith_pow(p); v = !r ? 0 : (v == LONG_MIN && r == -1) ? LONG_MIN : v / r; }
         else if (**p == '%') { (*p)++; long r = arith_pow(p); v = (r && r != -1) ? v % r : 0; }
         else break;
     }
@@ -1064,8 +1064,8 @@ static long arith_add(const char **p) {
     long v = arith_mul(p);
     for (;;) {
         arith_skip(p);
-        if (**p == '+') { (*p)++; v += arith_mul(p); }
-        else if (**p == '-') { (*p)++; v -= arith_mul(p); }
+        if (**p == '+') { (*p)++; v = (long)((unsigned long)v + (unsigned long)arith_mul(p)); }
+        else if (**p == '-') { (*p)++; v = (long)((unsigned long)v - (unsigned long)arith_mul(p)); }
         else break;
     }
     return v;
@@ -1075,8 +1075,8 @@ static long arith_shift(const char **p) {
     long v = arith_add(p);
     for (;;) {
         arith_skip(p);
-        if ((*p)[0] == '<' && (*p)[1] == '<') { *p += 2; v <<= arith_add(p); }
-        else if ((*p)[0] == '>' && (*p)[1] == '>') { *p += 2; v >>= arith_add(p); }
+        if ((*p)[0] == '<' && (*p)[1] == '<') { *p += 2; v = (long)((unsigned long)v << ((unsigned long)arith_add(p) % (sizeof(long)*CHAR_BIT))); }
+        else if ((*p)[0] == '>' && (*p)[1] == '>') { *p += 2; v >>= (unsigned long)arith_add(p) % (sizeof(long)*CHAR_BIT); }
         else break;
     }
     return v;
@@ -1498,11 +1498,24 @@ char *strip_quotes(const char *s) {
  * expanded string and append the resulting word(s) to `result`.
  * Takes ownership of `expanded`. */
 static void add_one_word(Shell *sh, char **result, int *nresult, char *expanded) {
-    int bc;
-    char **br = brace_expand(expanded, &bc);
-    free(expanded);
+    if ((!sh->opt_braceexpand || !strchr(expanded, '{')) &&
+        (sh->opt_noglob || !has_unescaped_glob(expanded))) {
+        if (*nresult < MAX_ARGS - 1) result[(*nresult)++] = unescape_word(expanded);
+        free(expanded);
+        return;
+    }
+    int bc = 1;
+    char **br;
+    if (sh->opt_braceexpand) {
+        br = brace_expand(expanded, &bc);
+        free(expanded);
+    } else {
+        br = sh_malloc(sizeof(*br));
+        br[0] = expanded;
+    }
 
-    for (int b = 0; b < bc && *nresult < MAX_ARGS - 1; b++) {
+    for (int b = 0; b < bc; b++) {
+        if (*nresult >= MAX_ARGS - 1) { free(br[b]); continue; }
         /* if noglob is set, or the word has no active glob char,
          * keep it as a literal (after removing quote protection) */
         if (sh->opt_noglob || !has_unescaped_glob(br[b])) {
@@ -1514,13 +1527,16 @@ static void add_one_word(Shell *sh, char **result, int *nresult, char *expanded)
         int gcount = 0;
         char **globs = glob_expand(br[b], &gcount);
         if (gcount > 0) {
-            for (int j = 0; j < gcount && *nresult < MAX_ARGS - 1; j++)
-                result[(*nresult)++] = globs[j];
+            for (int j = 0; j < gcount; j++) {
+                if (*nresult < MAX_ARGS - 1) result[(*nresult)++] = globs[j];
+                else free(globs[j]);
+            }
             free(globs);
             free(br[b]);
         } else {
-            /* no match — keep literal */
-            result[(*nresult)++] = unescape_word(br[b]);
+            /* no match — keep literal unless nullglob */
+            free(globs);
+            if (!sh->opt_nullglob) result[(*nresult)++] = unescape_word(br[b]);
             free(br[b]);
         }
     }
@@ -1846,6 +1862,11 @@ char **expand_words_q(char **words, int *quoted, int *count) {
 
     for (int i = 0; i < *count; i++) {
         int q = quoted ? quoted[i] : 0;
+        /* Plain lexical words have no generated fields to split. */
+        if (words[i] && *words[i] && !strpbrk(words[i], "\001\002\003$~\x60\\{*?[")) {
+            if (nresult < MAX_ARGS-1) result[nresult++] = sh_strdup(words[i]);
+            continue;
+        }
 
         /* A `[[ ... ]]` condition arrives as one pre-lexed word carrying a
          * \001 marker (see lex_double_bracket in lexer.c).  It must pass
@@ -1974,7 +1995,7 @@ typedef struct {
 } StrList;
 
 static void strlist_add(StrList *sl, const char *s) {
-    if (sl->count >= sl->cap) {
+    if (sl->count + 1 >= sl->cap) {
         sl->cap = sl->cap ? sl->cap * 2 : 16;
         sl->items = sh_realloc(sl->items, sl->cap * sizeof(char *));
     }
@@ -2005,6 +2026,7 @@ static void path_join(char *out, size_t outsz, const char *base, const char *nam
 /* recursive walker implementing zsh-style '**' (globstar) */
 static void globstar_walk(const char *base, char **parts, int nparts, int idx,
                           StrList *out) {
+    if (strlen(base) >= MAX_PATH - 256 || out->count >= MAX_ARGS) return;
     if (idx >= nparts) {
         strlist_add(out, base);
         return;
@@ -2012,13 +2034,6 @@ static void globstar_walk(const char *base, char **parts, int nparts, int idx,
     const char *part = parts[idx];
 
     if (strcmp(part, "**") == 0) {
-        /* bash globstar: a leading double-star component followed by more
-         * pattern matches one or more directory levels.  The zero-level
-         * case only applies when the double-star is the LAST component,
-         * where it stands for the directory itself plus everything below.
-         * The old code always tried the zero-directory branch, so a
-         * pattern like double-star + slash + name also matched plain
-         * names in the current directory. */
         if (idx == nparts - 1) {
             /* Trailing double-star: every entry at this level and below.
              * bash does NOT include the starting directory itself for a
@@ -2027,30 +2042,30 @@ static void globstar_walk(const char *base, char **parts, int nparts, int idx,
             if (!d) return;
             struct dirent *e;
             while ((e = readdir(d))) {
-                if (e->d_name[0] == '.') continue;
+                if (e->d_name[0] == '.' && (!shell_get()->opt_dotglob ||
+                    !strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))) continue;
                 char path[MAX_PATH];
                 path_join(path, sizeof(path), base, e->d_name);
                 strlist_add(out, path);
                 struct stat st;
-                if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+                if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode))
                     globstar_walk(path, parts, nparts, idx, out);
             }
             closedir(d);
             return;
         }
-        /* double-star followed by more pattern: it must consume AT LEAST
-         * one directory level.  Try the remainder against every directory
-         * at this level, then recurse for deeper levels. */
+        /* Match zero directories before descending. */
+        globstar_walk(base, parts, nparts, idx + 1, out);
         DIR *d2 = opendir(*base ? base : ".");
         if (!d2) return;
         struct dirent *e2;
         while ((e2 = readdir(d2))) {
-            if (e2->d_name[0] == '.') continue;
+            if (e2->d_name[0] == '.' && (!shell_get()->opt_dotglob ||
+                    !strcmp(e2->d_name, ".") || !strcmp(e2->d_name, ".."))) continue;
             struct stat st;
             char path[MAX_PATH];
             path_join(path, sizeof(path), base, e2->d_name);
-            if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
-                globstar_walk(path, parts, nparts, idx + 1, out);  /* here   */
+            if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
                 globstar_walk(path, parts, nparts, idx, out);      /* deeper */
             }
         }
@@ -2078,8 +2093,9 @@ static void globstar_walk(const char *base, char **parts, int nparts, int idx,
     DIR *d = opendir(*base ? base : ".");
     if (!d) return;
     struct dirent *e;
-    int flags = (part[0] == '.') ? 0 : FNM_PERIOD;  /* '*' skips dotfiles */
+    int flags = (part[0] == '.' || shell_get()->opt_dotglob) ? 0 : FNM_PERIOD;  /* '*' skips dotfiles */
     while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         if (fnmatch(part, e->d_name, flags) != 0) continue;
         char path[MAX_PATH];
         path_join(path, sizeof(path), base, e->d_name);
@@ -2132,7 +2148,10 @@ char **glob_expand(const char *pattern, int *count) {
         return globstar_glob(pattern, count);
 
     glob_t gl;
-    int flags = GLOB_TILDE | GLOB_BRACE | GLOB_MARK;
+    int flags = 0;
+#ifdef GLOB_PERIOD
+    if (sh->opt_dotglob) flags |= GLOB_PERIOD;
+#endif
 
     int rc = glob(pattern, flags, NULL, &gl);
     if (rc != 0) {
@@ -2142,11 +2161,14 @@ char **glob_expand(const char *pattern, int *count) {
     }
 
     char **result = sh_malloc((gl.gl_pathc + 1) * sizeof(char *));
-    for (size_t i = 0; i < gl.gl_pathc; i++)
-        result[i] = sh_strdup(gl.gl_pathv[i]);
-    *count = gl.gl_pathc;
+    *count = 0;
+    for (size_t i = 0; i < gl.gl_pathc; i++) {
+        const char *base = strrchr(gl.gl_pathv[i], '/');
+        base = base ? base + 1 : gl.gl_pathv[i];
+        if (!strcmp(base, ".") || !strcmp(base, "..")) continue;
+        result[(*count)++] = sh_strdup(gl.gl_pathv[i]);
+    }
     result[*count] = NULL;
-
     globfree(&gl);
     return result;
 }
@@ -2155,180 +2177,104 @@ char **glob_expand(const char *pattern, int *count) {
  *  Brace expansion — {a,b,c} → a b c  (zsh/ksh feature)
  *  Supports multiple groups and nesting.
  * ================================================================ */
-static char **brace_rec(const char *s, int *count) {
-    char **one = sh_malloc(2 * sizeof(char *));
-    one[0] = sh_strdup(s);
-    one[1] = NULL;
-    *count = 1;
+/* One result vector for the entire product. A global product limit also
+ * bounds input like {1..999999}{a,b} before allocating intermediate lists. */
+typedef struct {
+    char **words;
+    int count, capacity;
+    size_t bytes;
+} Product;
 
-    /* find first unescaped '{' */
-    const char *start = NULL;
+static int number(const char *s, long *value) {
+    char *end;
+    errno = 0;
+    *value = strtol(s, &end, 10);
+    return !errno && end != s && !*end && *value >= -2147483647 && *value <= 2147483647;
+}
+
+static void generate(Product *p, const char *s, int level) {
+    if (level > 64 || p->count >= MAX_ARGS - 1 || p->bytes > 16*1024*1024) {
+        fputs("besh: brace expansion limit exceeded\n", stderr);
+        shell_fatal(1);
+    }
+    const char *open = NULL, *end = NULL;
+    int depth = 0, comma = 0;
     for (const char *q = s; *q; q++) {
-        if (*q == '\\') { q++; continue; }
-        if (*q == '{') { start = q; break; }
+        if (*q == '\\' && q[1]) { q++; continue; }
+        if (*q == '{' && ++depth == 1) open = q;
+        if (*q == ',' && depth == 1) comma = 1;
+        if (*q == '}' && depth && !--depth) { end = q; break; }
     }
-    if (!start) return one;
-
-    /* find matching '}' (nesting-aware) */
-    int depth = 0;
-    const char *end = NULL;
-    for (const char *q = start; *q; q++) {
-        if (*q == '\\') { q++; continue; }
-        if (*q == '{') depth++;
-        else if (*q == '}') {
-            depth--;
-            if (depth == 0) { end = q; break; }
-        }
-    }
-    if (!end) return one;  /* unbalanced — leave literal */
-
-    /* split the inside on top-level commas */
-    int inner_len = end - start - 1;
-    char *inner = sh_strndup(start + 1, inner_len);
-
-    char *opts[512];
-    int nopts = 0;
-    int cur = 0, d = 0;
-    for (int i = 0; i < inner_len; i++) {
-        char c = inner[i];
-        if (c == '\\') { i++; continue; }
-        if (c == '{') d++;
-        else if (c == '}') d--;
-        else if (c == ',' && d == 0) {
-            inner[i] = '\0';
-            opts[nopts++] = inner + cur;
-            cur = i + 1;
-            if (nopts >= 511) break;
-        }
-    }
-    if (nopts == 0) {
-        /* no commas — support numeric/alpha ranges: {1..5}, {a..c} */
-        int lo = 0, hi = 0;
-        char cl = 0, ch = 0;
-        int is_num = 0, is_alpha = 0;
-        if (sscanf(inner, "%d..%d", &lo, &hi) == 2 && lo <= hi)
-            is_num = 1;
-        else if (sscanf(inner, "%c..%c", &cl, &ch) == 2 && cl <= ch)
-            is_alpha = 1;
-
-        if (is_num || is_alpha) {
-            char *prefix = sh_strndup(s, start - s);
-            char *suffix = sh_strdup(end + 1);
-
-            char **out = sh_malloc(2 * sizeof(char *));
-            int nout = 0, cap = 2;
-
-            if (is_num) {
-                char num[32];
-                for (int v = lo; v <= hi; v++) {
-                    snprintf(num, sizeof(num), "%d", v);
-                    size_t plen = strlen(prefix), nlen = strlen(num), slen = strlen(suffix);
-                    char *combined = sh_malloc(plen + nlen + slen + 1);
-                    memcpy(combined, prefix, plen);
-                    memcpy(combined + plen, num, nlen);
-                    memcpy(combined + plen + nlen, suffix, slen);
-                    combined[plen + nlen + slen] = '\0';
-
-                    /* Recurse: a range may be followed by further braces
-                     * (`{1..5}{a,b}`), and those must be expanded too.  The
-                     * list branch below already does this; the range branch
-                     * used to emit its products verbatim, so any brace to
-                     * the right survived into the output as literal text. */
-                    int subc = 0;
-                    char **sub = brace_rec(combined, &subc);
-                    free(combined);
-                    for (int j = 0; j < subc; j++) {
-                        if (nout >= cap) { cap = cap ? cap * 2 : 2;
-                                           out = sh_realloc(out, cap * sizeof(char *)); }
-                        out[nout++] = sub[j];
-                    }
-                    free(sub);
-                }
-            } else {
-                char chbuf[2] = { 0, 0 };
-                for (char v = cl; v <= ch; v++) {
-                    chbuf[0] = v;
-                    size_t plen = strlen(prefix), nlen = 1, slen = strlen(suffix);
-                    char *combined = sh_malloc(plen + nlen + slen + 1);
-                    memcpy(combined, prefix, plen);
-                    memcpy(combined + plen, chbuf, 1);
-                    memcpy(combined + plen + nlen, suffix, slen);
-                    combined[plen + nlen + slen] = '\0';
-
-                    int subc = 0;
-                    char **sub = brace_rec(combined, &subc);
-                    free(combined);
-                    for (int j = 0; j < subc; j++) {
-                        if (nout >= cap) { cap = cap ? cap * 2 : 2;
-                                           out = sh_realloc(out, cap * sizeof(char *)); }
-                        out[nout++] = sub[j];
-                    }
-                    free(sub);
+    if (end) {
+        char *part = sh_strndup(open+1, end-open-1);
+        size_t head = open-s;
+        char *next = sh_malloc(strlen(s) + 40);
+        memcpy(next, s, head);
+        int used = 0;
+        if (comma) {
+            char *start = part;
+            for (char *q = part; ; q++) {
+                if (*q == '\\' && q[1]) { q++; continue; }
+                if (*q == '{') depth++;
+                if (*q == '}') depth--;
+                if (!*q || (*q == ',' && !depth)) {
+                    int last = !*q;
+                    *q = 0;
+                    strcpy(stpcpy(next + head, start), end+1);
+                    generate(p, next, level+1);
+                    used = 1;
+                    if (last) break;
+                    start = q+1;
                 }
             }
-            /* Reserve the terminator: the loop above only grows the array
-             * when `nout >= cap` before storing, so a full final iteration
-             * leaves nout == cap and out[nout] would be one past the end.
-             * ASan caught this on `pre{1..2}post`. */
-            if (nout >= cap) { cap = nout + 1; out = sh_realloc(out, cap * sizeof(char *)); }
-            out[nout] = NULL;
-
-            free(prefix);
-            free(suffix);
-            free(inner);
-            free(one[0]);
-            free(one);
-            *count = nout;
-            return out;
+        } else {
+            char *second = strstr(part, "..");
+            if (second) {
+                *second = 0;
+                second += 2;
+                char *stride = strstr(second, "..");
+                long a, b, step = 1;
+                if (stride) { *stride = 0; stride += 2; }
+                int alpha = strlen(part)==1 && strlen(second)==1 &&
+                            isalpha((unsigned char)*part) && isalpha((unsigned char)*second);
+                if (alpha) { a = *part; b = *second; }
+                if ((alpha || (number(part,&a) && number(second,&b))) &&
+                    (!stride || number(stride,&step))) {
+                    int width = 0;
+                    if ((*part == '0' && part[1]) || (*second == '0' && second[1])) {
+                        width = strlen(part) > strlen(second) ? strlen(part) : strlen(second);
+                        if (width > 32) width = 32;
+                    }
+                    step = step ? labs(step) : 1;
+                    if (a > b) step = -step;
+                    for (long long v = a; step > 0 ? v <= b : v >= b; v += step) {
+                        if (alpha) snprintf(next+head, 2, "%c", v == '\\' ? 0 : (int)v);
+                        else snprintf(next+head, 36, "%0*lld", width, v);
+                        strcat(next+head, end+1);
+                        generate(p, next, level+1);
+                        used = 1;
+                    }
+                }
+            }
         }
-
-        free(inner);
-        return one;
+        free(part);
+        free(next);
+        if (used) return;
     }
-    opts[nopts++] = inner + cur;
-
-    /* build combinations and recurse */
-    char *prefix = sh_strndup(s, start - s);
-    char *suffix = sh_strdup(end + 1);
-
-    char **out = sh_malloc(2 * sizeof(char *));
-    int nout = 0, cap = 2;
-
-    for (int i = 0; i < nopts; i++) {
-        size_t plen = strlen(prefix), olen = strlen(opts[i]), slen = strlen(suffix);
-        char *combined = sh_malloc(plen + olen + slen + 1);
-        memcpy(combined, prefix, plen);
-        memcpy(combined + plen, opts[i], olen);
-        memcpy(combined + plen + olen, suffix, slen);
-        combined[plen + olen + slen] = '\0';
-
-        int subc;
-        char **sub = brace_rec(combined, &subc);
-        free(combined);
-        for (int j = 0; j < subc; j++) {
-            if (nout >= cap) { cap *= 2; out = sh_realloc(out, cap * sizeof(char *)); }
-            out[nout++] = sub[j];
-        }
-        free(sub);
+    if (p->count+1 >= p->capacity) {
+        p->capacity = p->capacity ? p->capacity*2 : 8;
+        p->words = sh_realloc(p->words, p->capacity*sizeof(char *));
     }
-    /* Reserve the NULL terminator.  Each iteration above only grows the
-     * array when `nout >= cap` *before* storing, so after the last store
-     * `nout` can equal `cap` — writing out[nout] then runs one element
-     * past the end (found by ASan on `{a,b}{1,2}`). */
-    if (nout >= cap) { cap = nout + 1; out = sh_realloc(out, cap * sizeof(char *)); }
-    out[nout] = NULL;
-
-    free(prefix);
-    free(suffix);
-    free(inner);
-    free(one[0]);
-    free(one);
-    *count = nout;
-    return out;
+    p->bytes += strlen(s)+1;
+    p->words[p->count++] = sh_strdup(s);
 }
 
 char **brace_expand(const char *str, int *count) {
-    return brace_rec(str, count);
+    Product p = {0};
+    generate(&p, str, 0);
+    p.words[p.count] = NULL;
+    *count = p.count;
+    return p.words;
 }
 
 /* ---- variable name lookup (for export -p etc.) ---------------- */

@@ -6,7 +6,7 @@ CFLAGS  := -Wall -Wextra -O2 -g
 LDFLAGS :=
 LDLIBS  :=
 
-SRCS    := main.c lexer.c parser.c executor.c builtins.c expand.c
+SRCS    := main.c runtime.c unicode.c memory.c lexer.c parser.c executor.c builtins.c expand.c
 OBJS    := $(SRCS:.c=.o)
 TARGET  := besh
 
@@ -17,11 +17,11 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LDLIBS)
 
-%.o: %.c shell.h
+%.o: %.c shell.h lexer.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 clean:
-	rm -f $(OBJS) $(TARGET)
+	rm -f $(OBJS) $(TARGET) fuzz-lexer
 
 run: $(TARGET)
 	./$(TARGET)
@@ -38,7 +38,7 @@ asan:
 	@echo "built ./$(TARGET) with ASan+UBSan"
 
 # --- tests -----------------------------------------------------------
-# test-diff        24 cases run under both bash and besh; outputs diffed
+# test-diff        cases run under both bash and besh; outputs diffed
 # test-interactive interactive line-editor / history / completion checks
 # test             both of the above, plus a few illustrative one-liners
 test-diff: $(TARGET)
@@ -68,3 +68,14 @@ test: $(TARGET)
 	@echo ""
 	@echo "=== All tests done ==="
 
+
+.PHONY: test-compat fuzz-lexer test-asan
+test-compat: $(TARGET)
+	python3 tests/compat.py
+
+test-asan: asan
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 tests/run.sh -v
+	python3 tests/compat.py
+
+fuzz-lexer:
+	$(CC) -I. -O1 -g -fsanitize=fuzzer,address,undefined lexer.c memory.c tests/fuzz_lexer.c -o fuzz-lexer

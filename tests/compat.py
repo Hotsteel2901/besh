@@ -1,0 +1,93 @@
+"""Run isolated, reproducible differential and malformed-input cases."""
+import os
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import tempfile
+
+exe = str(Path(os.environ.get("BESH", "./besh")).resolve())
+rng = random.Random(42)
+checks = 0
+
+
+def run(shell, script):
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        (root / "src").mkdir()
+        for i in range(16):
+            (root / ("src/" if i else "") / f"test{i}.c").touch()
+        (root / ".hidden").touch()
+        (root / "src/loop").symlink_to(root, target_is_directory=True)
+        env = dict(HOME=work, PATH='/usr/bin:/bin', LC_ALL='C',
+                   ASAN_OPTIONS='detect_leaks=1', UBSAN_OPTIONS='halt_on_error=1')
+        p = subprocess.run([*shell, "-c", script], cwd=work, capture_output=True,
+                           timeout=4, env=env)
+        files = {str(f.relative_to(root)): f.read_bytes()
+                 for f in root.rglob('*') if f.is_file()}
+        assert p.returncode >= 0 and b'Sanitizer' not in p.stderr, (script, p.stderr)
+        return p.returncode, p.stdout, p.stderr, files
+
+
+def check(script, ref=('bash', '--norc', '--noprofile'), mode='bash'):
+    global checks
+    a = run(ref, script)
+    b = run([exe, '--mode='+mode], script)
+    assert a == b, (script, a[:3], b[:3], a[3].get('out'), b[3].get('out'))
+    checks += 1
+
+
+for script in [
+    r"echo $'hello\nworld\t\x41\101'",
+    'x=abc; cat <<< "$x"',
+    'read -r a b <<< "first second"; echo "$b"',
+    'mapfile -t a <<< "two words"; echo "\u0024{a[0]}"',
+    """readarray -t -s 1 -n 2 a <<< $'a\\nb\\nc\\nd'; echo "\u0024{a[@]}" """,
+    '[[ foo12 =~ ([a-z]+)([0-9]+) ]]; echo "\u0024{BASH_REMATCH[@]}"',
+    '[[ fo =~ (f)(b)? ]]; echo "\u0024{#BASH_REMATCH[@]}"; [[ a =~ b ]]; echo "\u0024{#BASH_REMATCH[@]}"',
+    'false | true | false; echo "\u0024{PIPESTATUS[@]}"; echo "\u0024{PIPESTATUS[@]}"',
+    'set -o pipefail; false | true',
+    'x=$(false)',
+    'set -e; x=$(false; echo ok); echo "$x"',
+    'set -e; shopt -s inherit_errexit; x=$(false; echo ok); echo bad',
+    'set +B; echo {1..3}; set -B; echo {05..1..2} {z..w} {1..4..2}',
+    'shopt -s nullglob; echo missing*',
+    'shopt -s dotglob; echo *',
+    'shopt -s globstar; echo **/*.c',
+    'set -e; true && false; echo bad',
+    'set -e; false && true; echo ok',
+    'set -e; for x in 1 2; do false; echo bad; done',
+    """trap 'echo bye:$?' EXIT; exit 9; echo bad""",
+    """trap 'echo error:$?' ERR; false || true; false; echo end""",
+    """trap 'echo trace' DEBUG; echo one; echo two""",
+    """set -T; trap 'echo return' RETURN; f(){ echo body; }; f""",
+    """set -E; trap 'echo fail' ERR; f(){ false; echo body; }; f""",
+    "hash cat; hash -t cat; hash -r",
+    "builtin echo yes; eval 'echo hello'",
+    "export TEST_VALUE=42; printenv TEST_VALUE > out; echo err >&2; cat out",
+    'echo $((2**20)) $((8 / -1)) $((1<<65))',
+    'f(){ echo "$1"; }; f hello | cat > out; cat out',
+    'a=(' + ' '.join(str(i) for i in range(250)) + '); echo "\u0024{#a[@]}"',
+    'git init -q; git rev-parse --is-inside-work-tree; git status --porcelain',
+    'echo "int main(void){return 0;}" > sample.c; cc -fsyntax-only sample.c',
+]:
+    check(script)
+
+for _ in range(80):
+    x, y, z = rng.sample(range(2, 30), 3)
+    check(f'echo $((({x}+{y})*{z})) {{{x}..{y}..{z}}}')
+for i in range(32):
+    rc, out, err, _ = run([exe], 'echo unsafe; echo '+rng.choice(["'", '"'])+'a'*i)
+    assert rc == 2 and not out and err
+    checks += 1
+for name, args, samples in [
+    ('dash', [], ['echo {1..3}', 'x=value; echo "$x"']),
+    ('zsh', ['-f', '-o', 'autocd'], ['echo {5..1}', 'echo **/*.c', 'src 2>/dev/null; echo $?; echo *.c']),
+    ('fish', ['-N'], ['echo hello | cat', 'echo hello > out; cat out']),
+]:
+    path = shutil.which(name)
+    if not path:
+        raise SystemExit('Required reference missing: '+name)
+    for case in samples:
+        check(case, [path, *args], 'posix' if name=='dash' else name)
+print('Differential and malformed input checks:', checks)

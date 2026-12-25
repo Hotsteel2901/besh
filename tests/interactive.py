@@ -182,6 +182,18 @@ check("cnf handler defined in rc is invoked",
       "CNF:nosuchthing_abc" in o, repr(o[-300:]))
 check("shell keeps running after a handled miss", "\ndone\n" in o, repr(o[-300:]))
 
+
+for cluster in ["e\u0301", "👩🏽‍💻", "🇯🇵"]:
+    o = run_session([("echo X"+cluster+"\x7fY\r").encode()])
+    check("erase cluster "+cluster, "\nXY\n" in o, repr(o[-260:]))
+o = run_session([b"\033[200~echo paste\nend\033[201~", b"\r"])
+check("paste does not submit newline", "\npaste end\n" in o, repr(o[-300:]))
+o = run_session([b"git chec\t", b"\x03"])
+check("default git subcommand", "checkout" in o, repr(o[-250:]))
+o = run_session([b"echo one two\r", b"echo o\033f\r"])
+check("accept one word", "\none\n" in o, repr(o[-300:]))
+o = run_session([b"echo abc\r"],rc_lines=['preexec() { echo "seen=$1"; }'])
+check("preexec receives unevaluated line", "\nseen=echo abc\n" in o, repr(o[-300:]))
 print()
 print("interactive: PASS=%d FAIL=%d" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

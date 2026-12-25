@@ -16,45 +16,18 @@ static void hist_ensure_cap(int need);
  * the editor do not each need a hand-rolled unused-result dance. */
 static void em_write(int fd, const char *s, size_t n);
 
-/* ---- utility allocators (used everywhere) -------------------- */
-void *sh_malloc(size_t n) {
-    void *p = malloc(n);
-    if (!p) { perror("besh: malloc"); exit(1); }
-    return p;
-}
-void *sh_realloc(void *p, size_t n) {
-    void *q = realloc(p, n);
-    if (!q) { perror("besh: realloc"); exit(1); }
-    return q;
-}
-char *sh_strdup(const char *s) {
-    if (!s) return NULL;
-    char *d = strdup(s);
-    if (!d) { perror("besh: strdup"); exit(1); }
-    return d;
-}
-char *sh_strndup(const char *s, size_t n) {
-    if (!s) return NULL;
-    char *d = strndup(s, n);
-    if (!d) { perror("besh: strndup"); exit(1); }
-    return d;
-}
 /* Trim leading/trailing blanks in place.  NOTE: this returns an internal
  * pointer into `s` (or s+k), NOT a new allocation — never free() the
  * return value (free the original buffer instead). */
 char *sh_trim(char *s) {
     while (*s == ' ' || *s == '\t' || *s == '\n') s++;
+    if (!*s) return s;
     char *end = s + strlen(s) - 1;
     while (end > s && (*end == ' ' || *end == '\t' || *end == '\n')) end--;
     *(end + 1) = '\0';
     return s;
 }
 int sh_is_whitespace(int c) { return c == ' ' || c == '\t' || c == '\n'; }
-int sh_is_special_char(int c) {
-    return (c == '|' || c == '&' || c == ';' || c == '<' ||
-            c == '>' || c == '(' || c == ')' || c == '\n' || c == '\0');
-}
-
 /* ---- environment variable helpers ---------------------------- */
 char *sh_getenv(const char *name) {
     Shell *sh = shell_get();
@@ -64,15 +37,18 @@ char *sh_getenv(const char *name) {
     return getenv(name);  /* fallback to system environ */
 }
 void sh_setenv(const char *name, const char *value, int export_flag) {
+    if (!strcmp(name, "PATH")) hash_reset();
+    if (!strncmp(name, "PIPESTATUS", 10)) shell_get()->last_single_status = -1;
     Shell *sh = shell_get();
     /* look for existing */
     for (int i = 0; i < sh->nvars; i++) {
         if (strcmp(sh->vars[i].name, name) == 0) {
             if (sh->vars[i].readonly) return;
+            char *copy = sh_strdup(value);
             free(sh->vars[i].value);
-            sh->vars[i].value = sh_strdup(value);
+            sh->vars[i].value = copy;
             sh->vars[i].exported = export_flag || sh->vars[i].exported;
-            if (sh->vars[i].exported) setenv(name, value, 1);
+            if (sh->vars[i].exported) setenv(name, copy, 1);
             return;
         }
     }
@@ -92,6 +68,8 @@ void sh_setenv(const char *name, const char *value, int export_flag) {
     if (export_flag) setenv(name, value, 1);
 }
 void sh_unsetenv(const char *name) {
+    if (!strcmp(name, "PATH")) hash_reset();
+    if (!strncmp(name, "PIPESTATUS", 10)) shell_get()->last_single_status = -1;
     Shell *sh = shell_get();
     for (int i = 0; i < sh->nvars; i++) {
         if (strcmp(sh->vars[i].name, name) == 0) {
@@ -199,11 +177,13 @@ void var_set_array_attr(const char *base, int on) {
 }
 
 static void var_set_value_raw(Var *v, const char *val) {
+    char *copy = sh_strdup(val);
     free(v->value);
-    v->value = sh_strdup(val);
+    v->value = copy;
 }
 
 void var_array_set(const char *base, long idx, const char *value) {
+    if (!strcmp(base, "PIPESTATUS")) shell_get()->last_single_status = -1;
     Shell *sh = shell_get();
     /* honour readonly on the base variable */
     Var *b = var_find_entry(base);
@@ -222,7 +202,7 @@ void var_array_set(const char *base, long idx, const char *value) {
         sh->vars[sh->nvars].name       = sh_strdup(nm);
         sh->vars[sh->nvars].value      = sh_strdup(value);
         sh->vars[sh->nvars].exported   = 0;
-        sh->vars[sh->nvars].readonly   = b ? b->readonly : 0;
+        sh->vars[sh->nvars].readonly   = 0; /* readonly base rejected above */
         sh->vars[sh->nvars].array      = 0;
         sh->vars[sh->nvars].is_element = 1;
         sh->vars[sh->nvars].index      = idx;
@@ -230,7 +210,7 @@ void var_array_set(const char *base, long idx, const char *value) {
     }
 
     /* mark the base as an array */
-    if (!b || !b->array) var_set_array_attr(base, 1);
+    var_set_array_attr(base, 1); /* vars may have moved */
 
     /* mirror element 0 into the scalar entry */
     if (idx == 0) {
@@ -253,6 +233,7 @@ char *var_array_get(const char *base, long idx, int *is_set) {
 }
 
 int var_array_unset(const char *base, long idx) {
+    if (!strcmp(base, "PIPESTATUS")) shell_get()->last_single_status = -1;
     Shell *sh = shell_get();
     char nm[1024];
     snprintf(nm, sizeof(nm), "%s[%ld]", base, idx);
@@ -288,6 +269,7 @@ int var_array_unset(const char *base, long idx) {
 
 /* remove all element entries plus the scalar mirror */
 void var_array_clear(const char *base) {
+    if (!strcmp(base, "PIPESTATUS")) shell_get()->last_single_status = -1;
     Shell *sh = shell_get();
     int bl = strlen(base);
     for (int i = 0; i < sh->nvars; ) {
@@ -324,7 +306,7 @@ long *var_array_indices(const char *base, int *n) {
     /* scalar-only variable behaves like a 1-element array */
     if (m == 0) {
         for (int i = 0; i < sh->nvars; i++)
-            if (!sh->vars[i].is_element && strcmp(sh->vars[i].name, base) == 0)
+            if (!sh->vars[i].is_element && !sh->vars[i].array && strcmp(sh->vars[i].name, base) == 0)
                 { tmp[m++] = 0; break; }
     }
     for (int i = 1; i < m; i++) {           /* insertion sort */
@@ -539,29 +521,6 @@ void sh_assign(const char *name, const char *value, int export_flag, int append)
     }
     free(base);
 }
-char *resolve_path(const char *cmd) {
-    if (!cmd || !*cmd) return NULL;
-    /* absolute or relative path — check directly */
-    if (strchr(cmd, '/')) {
-        if (access(cmd, X_OK) == 0) return sh_strdup(cmd);
-        return NULL;
-    }
-    /* search PATH */
-    char *path = sh_getenv("PATH");
-    if (!path) path = "/usr/local/bin:/usr/bin:/bin";
-    char *path_copy = sh_strdup(path);
-    char *save = NULL;
-    char *dir = strtok_r(path_copy, ":", &save);
-    static char full[MAX_PATH];
-    while (dir) {
-        snprintf(full, sizeof(full), "%s/%s", dir, cmd);
-        if (access(full, X_OK) == 0) { free(path_copy); return sh_strdup(full); }
-        dir = strtok_r(NULL, ":", &save);
-    }
-    free(path_copy);
-    return NULL;
-}
-
 /* ================================================================
  *  SIGNAL HANDLING
  * ================================================================
@@ -622,7 +581,9 @@ void trap_run_pending(void) {
 
         sh->in_trap_handler = 1;
         int saved = sh->exit_status;
-        execute_string(action);       /* the trap's own `$?` is this one */
+        char *copy = sh_strdup(action);
+        execute_string(copy);
+        free(copy);
         sh->exit_status = saved;
         sh->in_trap_handler = 0;
     }
@@ -653,32 +614,25 @@ int trap_signal_number(const char *name) {
     return -1;
 }
 
+static volatile sig_atomic_t interrupted;
+
 void sigint_handler(int sig) {
     (void)sig;
-    Shell *sh = shell_get();
-    em_write(STDOUT_FILENO, "\n", 1);
-    /* Only the line editor owns a half-finished line, and the tty is in raw
-     * mode exactly while it does.  Wiping the edit buffer unconditionally
-     * would also destroy whatever the user had typed whenever a *command*
-     * was interrupted from outside (kill -INT, or Ctrl-C once a foreground
-     * job has taken the terminal back).  A running command restores cooked
-     * mode first, so term_in_raw tells the two cases apart. */
-    if (!sh->term_in_raw) return;
-    sh->line_pos = 0;
-    sh->line_len = 0;
-    sh->line_buf[0] = '\0';
-    if (sh->running) em_write(STDOUT_FILENO, sh->prompt, strlen(sh->prompt));
+    interrupted = 1;
 }
 
-static void sigchld_handler(int sig) {
-    (void)sig;
-    int saved_errno = errno;
-    pid_t pid;
-    int status;
-    while ((pid = waitpid(-1, &status, WNOHANG | WUNTRACED | WCONTINUED)) > 0) {
-        job_update(pid, status);
+/* Only collect registered background jobs at safe points. Foreground
+ * waiters own their children, including short-lived pipeline stages. */
+void reap_background(void) {
+    for (Job *j = shell_get()->jobs; j; j = j->next) {
+        if (j->status == JOB_DONE) continue;
+        for (int i = 0; i < j->npids; i++) {
+            int status;
+            pid_t pid = j->pids[i];
+            if (pid > 0 && waitpid(pid, &status, WNOHANG | WUNTRACED | WCONTINUED) > 0)
+                job_update(pid, status);
+        }
     }
-    errno = saved_errno;
 }
 
 static void sigtstp_handler(int sig) {
@@ -713,8 +667,10 @@ void signals_setup(void) {
         }
         tcsetpgrp(sh->term_fd, sh->shell_pgid);
 
-        signal(SIGINT,  sigint_handler);
-        signal(SIGCHLD, sigchld_handler);
+        struct sigaction sa = {0};
+        sa.sa_handler = sigint_handler;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT, &sa, NULL);
         signal(SIGTSTP, sigtstp_handler);
     }
 }
@@ -760,92 +716,6 @@ void sigchld_unblock(void) {
 }
 
 /* ================================================================
- *  UTF-8 aware helpers
- *  - utf8_decode : one code point + number of bytes consumed
- *  - cp_width    : terminal display width (1 / 2 / 0)
- *  - index helpers so every edit acts on whole characters
- * ================================================================ */
-typedef struct { int lo, hi; } URange;
-
-/* East-Asian Wide / Fullwidth code points → width 2 */
-static const URange width2_ranges[] = {
-    {0x1100, 0x115F}, {0x2329, 0x232A}, {0x2E80, 0x303E},
-    {0x3041, 0x33FF}, {0x3400, 0x4DBF}, {0x4E00, 0x9FFF},
-    {0xA000, 0xA4CF}, {0xAC00, 0xD7A3}, {0xF900, 0xFAFF},
-    {0xFE10, 0xFE19}, {0xFE30, 0xFE6F}, {0xFF01, 0xFF60},
-    {0xFFE0, 0xFFE6}, {0x1F300, 0x1F64F}, {0x1F900, 0x1F9FF},
-    {0x20000, 0x2FFFD}, {0x30000, 0x3FFFD},
-};
-/* combining marks / zero-width → width 0 */
-static const URange width0_ranges[] = {
-    {0x0300, 0x036F}, {0x0483, 0x0489}, {0x0591, 0x05BD},
-    {0x0610, 0x061A}, {0x064B, 0x065F}, {0x1AB0, 0x1AFF},
-    {0x1DC0, 0x1DFF}, {0x20D0, 0x20FF}, {0xFE00, 0xFE0F},
-    {0xFE20, 0xFE2F}, {0x200B, 0x200F},
-};
-
-static int in_ranges(const URange *r, int n, int cp) {
-    for (int i = 0; i < n; i++)
-        if (cp >= r[i].lo && cp <= r[i].hi) return 1;
-    return 0;
-}
-
-static int utf8_decode(const char *s, int *cp) {
-    unsigned char c = (unsigned char)s[0];
-    if (c < 0x80) { *cp = c; return 1; }
-    int n, v;
-    if      ((c & 0xE0) == 0xC0) { n = 2; v = c & 0x1F; }
-    else if ((c & 0xF0) == 0xE0) { n = 3; v = c & 0x0F; }
-    else if ((c & 0xF8) == 0xF0) { n = 4; v = c & 0x07; }
-    else { *cp = c; return 1; }                 /* invalid byte */
-    for (int i = 1; i < n; i++) {
-        unsigned char cc = (unsigned char)s[i];
-        if ((cc & 0xC0) != 0x80) { *cp = c; return 1; }   /* truncated */
-        v = (v << 6) | (cc & 0x3F);
-    }
-    *cp = v;
-    return n;
-}
-
-static int cp_width(int cp) {
-    if (cp < 32) return 0;
-    if (in_ranges(width0_ranges, (int)(sizeof(width0_ranges)/sizeof(URange)), cp))
-        return 0;
-    if (in_ranges(width2_ranges, (int)(sizeof(width2_ranges)/sizeof(URange)), cp))
-        return 2;
-    return 1;
-}
-
-/* display width of the first `len` bytes of s */
-static int utf8_width(const char *s, int len) {
-    int w = 0, i = 0;
-    while (i < len) {
-        int cp;
-        int n = utf8_decode(s + i, &cp);
-        if (n <= 0) n = 1;
-        w += cp_width(cp);
-        i += n;
-    }
-    return w;
-}
-
-/* start index of the character before byte offset `pos` */
-static int utf8_prev_index(const char *s, int pos) {
-    if (pos <= 0) return 0;
-    int i = pos - 1;
-    while (i > 0 && ((unsigned char)s[i] & 0xC0) == 0x80) i--;
-    return i;
-}
-
-/* start index of the character after byte offset `pos` */
-static int utf8_next_index(const char *s, int len, int pos) {
-    if (pos >= len) return len;
-    int i = pos + 1;
-    while (i < len && ((unsigned char)s[i] & 0xC0) == 0x80) i++;
-    return i;
-}
-
-/* ================================================================
  *  LINE EDITOR  (readline-style using termios + VT100 escapes)
  * ================================================================ */
 /* Enter raw mode.  The cooked settings are captured only once (the first
@@ -864,6 +734,7 @@ static void term_raw(void) {
         sh->term_in_raw = 1;
     }
     tcsetattr(sh->term_fd, TCSANOW, &sh->shell_termios);
+    em_write(sh->term_fd, "\033[?2004h", 8);
 }
 
 /* Restore cooked mode (no-op when we are not in raw mode). */
@@ -871,6 +742,7 @@ static void term_restore(void) {
     Shell *sh = shell_get();
     if (sh->term_in_raw) {
         tcsetattr(sh->term_fd, TCSANOW, &sh->orig_termios);
+        em_write(sh->term_fd, "\033[?2004l", 8);
         sh->term_in_raw = 0;
     }
 }
@@ -879,7 +751,12 @@ static void term_restore(void) {
 static int read_byte(void) {
     Shell *sh = shell_get();
     unsigned char c;
-    if (read(sh->term_fd, &c, 1) != 1) return -1;
+    for (;;) {
+        if (interrupted) { interrupted = 0; return 3; }
+        ssize_t n = read(sh->term_fd, &c, 1);
+        if (n == 1) break;
+        if (n == 0 || errno != EINTR) return -1;
+    }
     return c;
 }
 
@@ -926,6 +803,7 @@ static int read_key(void) {
         case 'H': return 256 + 'H';  /* Home  */
         case 'F': return 256 + 'F';  /* End   */
         case '~':                    /* the numeric-key forms */
+            if (!strcmp(params, "200")) return 512;
             if (strcmp(params, "3") == 0) return 256 + 127;  /* Delete */
             if (strcmp(params, "5") == 0) return 256 + 'U';  /* PgUp   */
             if (strcmp(params, "6") == 0) return 256 + 'V';  /* PgDn   */
@@ -937,6 +815,7 @@ static int read_key(void) {
         }
         return -2;   /* recognised, but a key we do not map */
     }
+    if (b == 'f') return 256 + 'f';
     if (b == 'O') {
         /* SS3 sequences */
         int d = read_byte();
@@ -969,85 +848,37 @@ static int hl_is_known_command(const char *w) {
     return 0;
 }
 
-/* read one "word" starting at p, honoring quotes/escapes; returns end ptr */
-static const char *hl_scan_word(const char *p) {
-    char quote = 0;
-    while (*p) {
-        char c = *p;
-        if (quote) {
-            if (c == quote) quote = 0;
-            else if (c == '\\' && quote == '"' && p[1]) p++;
-        } else {
-            if (c == '\'' || c == '"') quote = c;
-            else if (c == '\\' && p[1]) { p++; }
-            else if (sh_is_whitespace(c)) break;
-        }
-        p++;
-    }
-    return p;
-}
-
+/* The editor and parser use the same token boundaries, including quoted
+ * operators and incomplete words. Never evaluate a token while drawing. */
 static void write_highlighted(int fd, const char *line) {
-    static char ob[131072];
-    int o = 0;
-    const char *p = line;
-    int first = 1;   /* command position */
-
-    while (*p) {
-        if (*p == ' ' || *p == '\t') {
-            if (o + 8 >= (int)sizeof(ob)) { em_write(fd, ob, o); o = 0; }
-            ob[o++] = *p++;
-            continue;
-        }
-
-        const char *end = hl_scan_word(p);
-        int wlen = end - p;
-        char *word = sh_strndup(p, wlen);
-
-        const char *color;
-        if (first) {
-            color = hl_is_known_command(word) ? "\x1b[1;32m" : "\x1b[1;31m";
-        } else if (word[0] == '-' && word[1] && word[1] != '\0') {
-            color = "\x1b[0;33m";                 /* options */
-        } else if (word[0] == '$' && word[1]) {
-            color = "\x1b[0;36m";                 /* variables */
-        } else if (word[0] == '\'' || word[0] == '"') {
-            color = "\x1b[0;32m";                 /* quoted strings */
-        } else if (strchr(word, '<') || strchr(word, '>')) {
-            color = "\x1b[1;35m";                 /* redirections */
-        } else {
-            int numeric = 1;
-            for (const char *q = word; *q; q++) {
-                if (!(*q >= '0' && *q <= '9')) { numeric = 0; break; }
-            }
-            if (numeric) color = "\x1b[0;35m";    /* numbers */
-            else {
-                struct stat st;
-                if (stat(word, &st) == 0 && S_ISDIR(st.st_mode))
-                    color = "\x1b[1;34m";         /* directories */
-                else
-                    color = NULL;                 /* normal */
-            }
-        }
-
-        if (o + wlen + 32 >= (int)sizeof(ob)) { em_write(fd, ob, o); o = 0; }
-        if (color) {
-            int n = snprintf(ob + o, sizeof(ob) - o, "%s", color);
-            o += n;
-        }
-        memcpy(ob + o, p, wlen);
-        o += wlen;
-        if (color) {
-            int n = snprintf(ob + o, sizeof(ob) - o, "\x1b[0m");
-            o += n;
-        }
-
-        free(word);
-        p = end;
-        first = 0;
+    Lexer *l = lexer_new(line);
+    l->quiet = 1;
+    int first = 1;
+    while (l->pos < l->len) {
+        int start = l->pos;
+        int type = lexer_next(l);
+        if (l->pos <= start) break;
+        const char *color = NULL;
+        const char *w = l->token_text;
+        if (l->syntax_error) color = "\033[4;31m";
+        else if (type == TOK_EOF) color = "\033[2m";
+        else if (type != TOK_WORD) {
+            color = "\033[35m";
+            first = type == TOK_PIPE || type == TOK_SEMI || type == TOK_BG ||
+                    type == TOK_AND || type == TOK_OR || type == TOK_NEWLINE;
+        } else if (first) {
+            color = builtin_is(w) ? "\033[1;36m" :
+                    hl_is_known_command(w) ? "\033[1;32m" : "\033[1;31m";
+            if (!strchr(w, '=')) first = 0;
+        } else if (l->token_quoted) color = "\033[32m";
+        else if (*w == '$') color = "\033[36m";
+        else if (*w == '-') color = "\033[33m";
+        else if (access(w, F_OK) == 0) color = "\033[34m";
+        if (color) em_write(fd, color, strlen(color));
+        em_write(fd, line+start, l->pos-start);
+        if (color) em_write(fd, "\033[0m", 4);
     }
-    ob[o] = '\0';
-    em_write(fd, ob, o);
+    lexer_free(l);
 }
 
 /* ================================================================
@@ -1130,10 +961,11 @@ static void line_refresh(void) {
     int sugg = 0;
     if (sh->opt_autosuggest && sh->line_pos == sh->line_len)
         sugg = autosuggest_update();
+    else { free(sh->suggestion); sh->suggestion = NULL; }
     if (sugg > 0) {
         static char sbuf[131072];
         int n = snprintf(sbuf, sizeof(sbuf), "\x1b[2m%s\x1b[22m", sh->suggestion);
-        em_write(sh->term_fd, sbuf, n);
+        if (n > 0) em_write(sh->term_fd, sbuf, strnlen(sbuf, sizeof(sbuf)));
     }
 
     /* reposition the cursor using cursor-left escapes.
@@ -1420,18 +1252,20 @@ static void line_complete(void) {
         CompSpec *cs = compspec_find(cmdname);
         free(cmdname);
         if (cs) {
+            int nospace = cs->nospace, fallback = cs->fallback;
             char **cands = NULL;
             int nc = 0;
             compgen_generate(cs->action, cs->wordlist, cs->func, word,
                              &cands, &nc);
             if (nc > 0) {
                 line_apply_matches(cands, nc, (int)strlen(word));
+                if (nc == 1 && !nospace) line_insert(32);
                 compgen_free(cands, nc);
                 free(word);
                 return;
             }
             compgen_free(cands, nc);
-            /* no candidates — fall through to filename completion */
+            if (!fallback) { free(word); return; }
         }
     }
 
@@ -1444,6 +1278,7 @@ static void line_complete(void) {
     if (slash) {
         file_part = sh_strdup(slash + 1);
         int dlen = slash - word;
+        if (dlen >= MAX_PATH) { free(file_part); free(word); return; }
         if (dlen == 0) {
             strcpy(dir_path, "/");
         } else {
@@ -1632,6 +1467,22 @@ static char *read_line(void) {
         if (key < 0) { em_write(sh->term_fd, "\r\n", 2); return NULL; }
 
         switch (key) {
+        case 512: {
+            /* Consume the entire paste before interpreting any editor key.
+             * Drop terminal controls and fold embedded newlines to spaces. */
+            const char *stop = "\033[201~";
+            int n = 0;
+            for (;;) {
+                int c = read_byte();
+                if (c < 0) return NULL;
+                if (c == stop[n]) { if (++n == 6) break; continue; }
+                n = 0;
+                if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+                if (c >= 32 && c != 127 && sh->line_len < MAX_LINE-1) line_insert(c);
+            }
+            line_refresh();
+            break;
+        }
         case '\r': case '\n':  /* Enter */
             em_write(sh->term_fd, "\r\n", 2);
             sh->line_buf[sh->line_len] = '\0';
@@ -1686,9 +1537,22 @@ static char *read_line(void) {
             }
             break;
 
+        case 256 + 'f':  /* Alt-F accepts one suggested word */
+            if (sh->suggestion && sh->line_pos == sh->line_len) {
+                const char *p = sh->suggestion;
+                while (*p == ' ') line_insert(*p++);
+                while (*p && *p != ' ') line_insert(*p++);
+                line_refresh();
+            }
+            break;
         case 6:   /* Ctrl-F — forward, or accept a suggestion */
             if (sh->line_pos == sh->line_len)
-                accept_suggestion();
+                {
+                    if (sh->suggestion) {
+                        int n = utf8_next_index(sh->suggestion, strlen(sh->suggestion), 0);
+                        line_insert_str(sh->suggestion, n);
+                    }
+                }
             else
                 sh->line_pos = utf8_next_index(sh->line_buf, sh->line_len, sh->line_pos);
             line_refresh();
@@ -2230,8 +2094,14 @@ void history_append(void) {
     Shell *sh = shell_get();
     if (!sh->hist_file) return;
     if (sh->hist_written >= sh->nhist) return;
-    FILE *f = fopen(sh->hist_file, "a");
-    if (!f) return;
+    int fd = open(sh->hist_file, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0600);
+    if (fd < 0) { perror(sh->hist_file); return; }
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    while (fcntl(fd, F_SETLKW, &lock) < 0) {
+        if (errno != EINTR) { perror("history"); close(fd); return; }
+    }
+    FILE *f = fdopen(fd, "a");
+    if (!f) { close(fd); return; }
     for (int i = sh->hist_written; i < sh->nhist; i++)
         fprintf(f, "#%ld\n%s\n", sh->hist_time[i], sh->history[i]);
     fclose(f);
@@ -2279,8 +2149,7 @@ void history_read(void) {
 }
 
 void history_save(void) {
-    /* Persist the whole in-memory history (bash-like overwrite on exit). */
-    history_write();
+    history_append();
 }
 
 void history_load(void) {
@@ -2291,19 +2160,21 @@ void history_load(void) {
 }
 
 /* ---- shell init / destroy ------------------------------------ */
-void shell_init(void) {
+void shell_init(int interactive) {
     Shell *sh = shell_get();
     memset(sh, 0, sizeof(*sh));
 
     sh->term_fd = STDIN_FILENO;
+    sh->last_single_status = -1;
     sh->running = 1;
-    sh->job_interactive = isatty(STDIN_FILENO);
+    sh->job_interactive = interactive;
     sh->linenum = 0;
     sh->opt_noclobber = 0;
     sh->opt_allexport = 0;
     sh->opt_noglob = 0;
-    sh->opt_autocd = 1;            /* fish/zsh: implicit cd */
-    sh->opt_globstar = 1;          /* zsh: '**' recursive glob */
+    sh->opt_braceexpand = sh->opt_hashall = 1;
+    sh->opt_autocd = sh->job_interactive;            /* fish/zsh: implicit cd */
+    sh->opt_globstar = sh->job_interactive;          /* zsh: '**' recursive glob */
     sh->opt_autosuggest = 1;       /* fish: history suggestions */
     sh->opt_syntaxhighlight = 1;   /* fish: colored input */
     sh->opt_histignoredups = 1;    /* skip consecutive duplicates */
@@ -2484,8 +2355,7 @@ void shell_destroy(void) {
  * through the normal teardown while keeping the status and the "stop now"
  * semantics. */
 void shell_fatal(int status) {
-    shell_destroy();
-    exit(status);
+    exit(shell_finish(status));
 }
 
 /* ---- prompt builder (bash PS1 + zsh prompt escapes) ---------- */
@@ -2759,6 +2629,16 @@ static void source_rc(void) {
     const char *home = sh_getenv("HOME");
     if (!home) return;
     char path[MAX_PATH];
+    const char *xdg = sh_getenv("XDG_CONFIG_HOME");
+    int n = xdg && *xdg == '/' ? snprintf(path, sizeof(path), "%s/besh/config", xdg)
+                               : snprintf(path, sizeof(path), "%s/.config/besh/config", home);
+    if (n > 0 && (size_t)n < sizeof(path) && access(path, F_OK) == 0) {
+        FILE *config = fopen(path, "r");
+        if (!config) { perror(path); return; }
+        sh_run_stream(config);
+        fclose(config);
+        return;
+    }
     snprintf(path, sizeof(path), "%s/.beshrc", home);
 
     FILE *f = fopen(path, "r");
@@ -2771,8 +2651,31 @@ static void source_rc(void) {
  *  MAIN — REPL loop
  * ================================================================ */
 int main(int argc, char **argv) {
-    shell_init();
+    int first = argc > 1 && !strncmp(argv[1], "--mode=", 7) ? 2 : 1;
+    shell_init(isatty(STDIN_FILENO) && (argc == first || !strcmp(argv[first], "-i")));
     Shell *sh = shell_get();
+
+    int interactive = sh->job_interactive;
+    sh->opt_autocd = sh->opt_globstar = interactive;
+    if (argc > 1 && !strncmp(argv[1], "--mode=", 7)) {
+        const char *mode = argv[1] + 7;
+        int zsh = !strcmp(mode, "zsh");
+        int fish = !strcmp(mode, "fish");
+        int modern = !strcmp(mode, "modern");
+        int posix = !strcmp(mode, "posix");
+        if (!zsh && !fish && !modern && !posix && strcmp(mode, "bash")) {
+            fprintf(stderr, "besh: unknown mode: %s\n", mode);
+            return shell_finish(2);
+        }
+
+        sh->opt_autocd = interactive && (zsh || fish || modern);
+        sh->opt_globstar = zsh || (modern && interactive);
+        sh->opt_braceexpand = !posix;
+        sh->opt_inherit_errexit = posix;
+        sh->opt_autosuggest = sh->opt_syntaxhighlight = modern || fish || zsh;
+        sh_setenv("BESH_MODE", mode, 0);
+        argv++; argc--;
+    } else sh_setenv("BESH_MODE", "modern", 0);
 
     /* -c command [name [args...]] : run the command string.
      * $0 is the first trailing word (default "besh"), $1.. follow it —
@@ -2795,8 +2698,7 @@ int main(int argc, char **argv) {
             if (ret == 0) ret = sh->exit_status;
             if (ret == 0) ret = 1;
         }
-        shell_destroy();
-        return ret;
+        return shell_finish(ret);
     }
 
     /* script file [args...] : $0 is the script path, $1.. the args */
@@ -2807,8 +2709,7 @@ int main(int argc, char **argv) {
         if (!f) { perror(argv[1]); shell_destroy(); return 1; }
         int ret = sh_run_stream(f);
         fclose(f);
-        shell_destroy();
-        return ret;
+        return shell_finish(ret);
     }
 
     /* interactive mode */
@@ -2842,8 +2743,7 @@ int main(int argc, char **argv) {
             }
         }
         free(buf);
-        shell_destroy();
-        return ret;
+        return shell_finish(ret);
     }
 
     /* ---- interactive REPL ---- */
@@ -2855,6 +2755,7 @@ int main(int argc, char **argv) {
            "\x1b[0m");
     fflush(stdout);   /* emit the reset now, not with the first command */
 
+    editor_defaults();
     source_rc();   /* load ~/.beshrc (aliases, abbrs, setopt, PROMPT) */
 
     /* Logical input buffer for multi-line editing.  `prev_kind` is the
@@ -2877,6 +2778,7 @@ int main(int argc, char **argv) {
             snprintf(sh->prompt, sizeof(sh->prompt), "%s",
                      (ps2 && *ps2) ? ps2 : "> ");
         } else {
+            run_hook("precmd", NULL);
             build_prompt();
         }
 
@@ -2943,6 +2845,7 @@ int main(int argc, char **argv) {
             sh->job_interactive = 0;
             term_restore();
             sh->in_condition = 0;     /* never leak condition state */
+            run_hook("preexec", trimmed);
             sh->exit_status = execute_string(trimmed);
             sh->job_interactive = saved_jc;
             sh->return_request = 0;   /* drop a stray top-level return */
@@ -2961,6 +2864,5 @@ int main(int argc, char **argv) {
     }
 
     free(multi);   /* in case we stopped mid-continuation */
-    shell_destroy();
-    return sh->exit_status;
+    return shell_finish(sh->exit_status);
 }

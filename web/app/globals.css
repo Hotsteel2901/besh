@@ -1,166 +1,76 @@
-/* Fonts must be imported before any other rule, otherwise the browser drops
- * the @import entirely and the whole site falls back to system fonts. */
-@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Orbitron:wght@600;700;800;900&display=swap');
-
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
-
-:root {
-  --void-bg: #0f0f23;
-  --panel: #161033;
-  --panel-2: #1a1030;
-  --line: rgba(124, 58, 237, 0.35);
-
-  --accent: #a78bfa;        /* purple, readable on dark (6.9:1) */
-  --accent-bright: #c4b5fd;
-  --accent-strong: #8b5cf6; /* borders and glows */
-  --green: #4ade80;         /* readable green for text */
-  --green-bright: #00ff41;  /* terminal accents */
-  --rose: #fb7185;
-  --amber: #fbbf24;
-
-  --text-1: #e8eaf6;        /* body copy (15:1) */
-  --text-2: #b9b3de;        /* secondary copy (8:1) */
-  --text-3: #918cb8;        /* captions and labels (5.5:1) */
+*{box-sizing:border-box}
+body,h1,h2,p,pre{margin:0}
+html{scroll-behavior:smooth}
+.site{--paper:#f6f5ef;--ink:#191a17;--muted:#595a53;--rule:#c8c9bf;--hot:#ff5827;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;--space:clamp(24px,5vw,88px);background:var(--paper);color:var(--ink);font:16px Arial,"Helvetica Neue",sans-serif;min-height:100vh;transition:background .24s,color .24s;padding:0 var(--space)}
+.site.dark{--paper:#191a17;--ink:#f4f3ec;--muted:#c4c7bb;--rule:#494b43}
+header,main,footer{max-width:1480px;margin:auto}
+a,button{color:inherit;font:inherit;text-decoration:none;cursor:pointer;border:0;background:none;padding:0;transition:color .18s,background .18s}
+button:disabled{opacity:.6}
+a:hover,button:hover,summary:hover{color:#d83e0d}
+:focus-visible{outline:3px solid var(--hot);outline-offset:4px}
+header,nav,.tools,.brand,.actions,footer,.bar,.entry,.trace,.label{display:flex;align-items:center}
+header,footer,.bar{justify-content:space-between}
+header{height:84px;border-bottom:1px solid var(--rule);font-size:15px;font-weight:600}
+.brand{gap:10px;font-size:26px;font-weight:800;letter-spacing:-1.3px}
+.brand i{font:900 21px/36px var(--mono);color:#171813;background:var(--hot);width:36px;text-align:center}
+nav,.tools,footer{gap:clamp(15px,2.7vw,48px)}
+.tools{gap:22px}.tools button:nth-child(2){font-size:22px}
+.hero,.spread{display:grid;grid-template-columns: .94fr 1.06fr;gap:6vw}
+.hero{align-items:center;padding:clamp(70px,7vw,122px) 0;animation:appear .5s ease-out}
+.label,label,small,.bar,.trace,code{font:600 12px/1.5 var(--mono);letter-spacing:.065em}
+.dot{background:var(--hot);width:10px;height:10px;margin-right:10px}
+h1{font-weight:800;font-size:clamp(104px,13.5vw,221px);letter-spacing:-.095em;line-height:1.03;margin:14px 0 24px -.055em}
+h1 span{display:inline-block;font-size:0;width:5vw;max-width:80px;height:1.2vw;background:var(--hot);margin-left:1.1vw;vertical-align:baseline}
+h2{font-size:clamp(32px,3.5vw,60px);line-height:1.09;letter-spacing:-.055em;margin:20px 0}
+.intro h2{font-size:clamp(24px,2.15vw,38px);letter-spacing:-.045em}
+p{font-size:clamp(16px,1.24vw,21px);line-height:1.65;color:var(--muted);max-width:51ch}
+.actions{gap:26px;margin-top:34px;font-weight:600}
+.primary,.entry button{background:var(--hot);color:#171813;font-weight:700}
+.primary{padding:17px 23px}
+.primary:hover,.entry button:hover{background:#ff8158;color:#111}
+.console{background:#1a1c19;color:#ebeee3;font:clamp(14px,1.15vw,19px)/1.62 var(--mono);box-shadow:7px 7px 0 var(--hot);overflow:hidden;border:1px solid #363934}
+.demo,.spread>div,.entry .field{min-width:0}
+.bar,.trace{background:#242722;color:#c3c6ba;padding:16px 22px}
+.bar b,.entry b,.op,.trace span{color:#ff845d}
+.log{padding:15px 24px;height:clamp(200px,17vw,290px);overflow:auto}
+pre,textarea{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}
+.log pre{margin:0 0 11px;color:#ced1c7}
+.log strong,.cmd{color:#c2ea95;font-weight:500}
+.entry{padding:16px 22px;border-top:1px solid #41443e;gap:12px}
+.field{position:relative;flex:1}
+.field pre{pointer-events:none;min-height:1.6em;max-height:8em;overflow:hidden}
+textarea{position:absolute;inset:0;width:100%;height:100%;resize:none;color:transparent;caret-color:white;padding:0;border:none;background:none;outline:none!important}
+.entry:focus-within{box-shadow:inset 3px 0 var(--hot)}
+.entry button{font:600 14px var(--mono);padding:10px 13px;white-space:nowrap}
+em{color:#ff967f}.ghost{color:#90958a}
+.trace{gap:12px;font-size:11px;overflow-wrap:anywhere}
+.demo p{font-size:14px;line-height:1.5;max-width:none;margin:24px 0 12px}
+small{letter-spacing:0;color:var(--muted)}
+.ruler{height:20px;background:repeating-linear-gradient(90deg,var(--muted) 0 1px,transparent 1px 80px),repeating-linear-gradient(90deg,var(--rule) 0 1px,transparent 1px 10px) bottom/100% 8px no-repeat}
+.spread{padding:var(--space) 0;border-top:1px solid var(--rule);grid-template-columns: .76fr 1.24fr;scroll-margin-top:20px}
+.spread pre{padding:24px;background:#22241f;color:#f4f5ee;font:15px/1.8 var(--mono);margin:16px 0}
+.code{position:relative}.code button{position:absolute;bottom:10px;right:12px;color:#ff9373;padding:8px;font-family:var(--mono)}
+.spread a{display:inline-block;margin-top:12px;text-decoration:underline;text-underline-offset:4px}
+summary,article{padding:20px 0;border-bottom:1px solid var(--rule)}
+summary{font-size:21px;cursor:pointer;list-style:none;font-weight:600;letter-spacing:-.035em}
+summary:after{content:'+';float:right;color:var(--hot)}
+details[open] summary:after{content:'−'}
+details[open] p,article p,table+p{margin-top:15px}
+code{font-size:16px}table{font:clamp(11px,1.15vw,17px)/1.6 var(--mono);width:100%;border-collapse:collapse}
+th,td{padding:16px 2px;text-align:right;border-bottom:1px solid var(--rule)}
+th:first-child,td:first-child{text-align:left}
+tbody tr:first-child{font-weight:bold;box-shadow:0 2px var(--hot)}
+footer{flex-wrap:wrap;border-top:1px solid var(--rule);padding:36px 0;font-weight:bold}
+@keyframes appear{from{opacity:0;transform:translateY(8px)}}
+@media(max-width:900px){
+.hero,.spread{grid-template-columns:1fr;gap:42px}
+.hero{padding:48px 0}
+h1{font-size:clamp(96px,24vw,168px)}
+h1 span{width:10vw;height:2vw;margin-left:2vw}
+nav{display:none}header{height:68px}.tools{gap:16px}
+.spread{padding:46px 0}.log{height:225px}
+p{max-width:none}.trace,.bar,.entry{padding:14px}.trace{font-size:10px}
+.log{padding:14px}.entry{gap:7px}.entry button{font-size:12px;padding:9px}
+.actions{gap:16px;font-size:14px}.site{--space:5vw}.spread pre{font-size:13px;padding:16px}
 }
-
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--accent-strong) var(--void-bg);
-}
-
-html {
-  scroll-behavior: smooth;
-}
-
-body {
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
-  background: var(--void-bg);
-  color: var(--text-1);
-  overflow-x: hidden;
-  -webkit-font-smoothing: antialiased;
-}
-
-::selection {
-  background: rgba(139, 92, 246, 0.35);
-  color: #fff;
-}
-
-/* Visible focus ring everywhere — the default outline is invisible on this
- * dark surface, which made the whole page unusable by keyboard. */
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-  border-radius: 3px;
-}
-
-/* ---- decorative layers ------------------------------------------ */
-
-.crt-overlay::before {
-  content: "";
-  position: fixed;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-  background: repeating-linear-gradient(
-    0deg,
-    rgba(0, 0, 0, 0.16) 0px,
-    rgba(0, 0, 0, 0.16) 1px,
-    transparent 1px,
-    transparent 3px
-  );
-  opacity: 0.35;
-  pointer-events: none;
-}
-
-/* Glow is reserved for display type only, and kept soft so glyph edges
- * stay crisp. */
-.neon-glow {
-  text-shadow: 0 0 12px rgba(139, 92, 246, 0.55), 0 0 40px rgba(139, 92, 246, 0.25);
-}
-
-.neon-glow-green {
-  text-shadow: 0 0 10px rgba(0, 255, 65, 0.35);
-}
-
-.neon-border {
-  border: 1px solid var(--line);
-  box-shadow: 0 0 0 1px rgba(139, 92, 246, 0.08), 0 18px 50px -30px rgba(139, 92, 246, 0.5);
-}
-
-@layer components {
-  /* One container width and rhythm for every section. */
-  .shell {
-    @apply relative z-10 mx-auto w-full max-w-6xl px-5 sm:px-6;
-  }
-
-  .section {
-    @apply py-16 md:py-24;
-  }
-
-  .kicker {
-    @apply mb-3 font-mono text-[11px] uppercase tracking-[0.35em] text-[color:var(--green)];
-  }
-
-  .section-title {
-    @apply font-display text-3xl font-black uppercase tracking-[0.12em] text-[color:var(--text-1)] md:text-5xl;
-  }
-
-  .section-sub {
-    @apply mx-auto mt-4 max-w-2xl font-mono text-sm leading-relaxed text-[color:var(--text-2)];
-  }
-
-  .panel {
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    background: linear-gradient(150deg, rgba(26, 16, 48, 0.85), rgba(15, 15, 35, 0.92));
-  }
-
-  .chip {
-    @apply inline-flex items-center rounded border px-2.5 py-1 font-mono text-xs;
-    border-color: rgba(139, 92, 246, 0.35);
-    background: rgba(139, 92, 246, 0.08);
-    color: var(--text-2);
-  }
-
-  .btn {
-    @apply inline-flex min-h-[40px] items-center justify-center gap-2 rounded border px-4 font-mono text-sm transition-colors;
-    border-color: var(--line);
-    color: var(--text-1);
-  }
-
-  .btn:hover {
-    border-color: rgba(167, 139, 250, 0.7);
-    background: rgba(139, 92, 246, 0.12);
-  }
-
-  .btn-primary {
-    border-color: rgba(74, 222, 128, 0.5);
-    background: rgba(74, 222, 128, 0.1);
-    color: var(--green);
-  }
-
-  .btn-primary:hover {
-    border-color: rgba(74, 222, 128, 0.9);
-    background: rgba(74, 222, 128, 0.18);
-  }
-}
-
-@layer utilities {
-  .text-glow {
-    text-shadow: 0 0 12px rgba(139, 92, 246, 0.5), 0 0 36px rgba(139, 92, 246, 0.22);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  html {
-    scroll-behavior: auto;
-  }
-  *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-  }
-}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{animation:none!important;transition:none!important}}

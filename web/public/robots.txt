@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /besh/
+Sitemap: https://hotsteel2901.github.io/besh/sitemap.xml

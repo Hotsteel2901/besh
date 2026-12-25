@@ -596,8 +596,7 @@ static void exec_array_literal(const char *word, int export_flag) {
     char *toks[MAX_ARGS];
     int qt[MAX_ARGS];
     int nt = 0;
-    int t;
-    while ((t = lexer_next(lx)) == TOK_WORD && nt < MAX_ARGS - 1) {
+    while (lexer_next(lx) == TOK_WORD && nt < MAX_ARGS - 1) {
         toks[nt] = sh_strdup(lx->token_text);
         qt[nt] = lx->token_quoted;
         nt++;
@@ -669,7 +668,7 @@ static int execute_simple(ASTNode *node, int background_child) {
 
     int cmd_start = n_assign;  /* index of first non-assignment word */
 
-    if (n_assign == expanded_argc) {
+    if (n_assign >= expanded_argc) {
         /* Assignment-only commands return the last substitution status. */
         int ret = sh->sub_status;
         for (int i = 0; i < n_assign; i++) {
@@ -683,6 +682,11 @@ static int execute_simple(ASTNode *node, int background_child) {
         for (int j = 0; j < expanded_argc; j++) free(expanded_argv[j]);
         free(expanded_argv);
         return ret;
+    }
+
+    if (!expanded_argv[cmd_start]) {
+        var_free_list(expanded_argv, expanded_argc);
+        return 1;
     }
 
     /* prefix assignments: temporarily set env for the command */

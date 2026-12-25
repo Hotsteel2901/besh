@@ -1,5 +1,6 @@
 # Changes since 0d1562f
 
+* Keep multiline functions intact, restore long UTF-8 history entries and diagnose a bare `[`.
 * Added shell option presets, XDG fallback, here strings, ANSI-C escapes,
   capture and pipeline arrays, mapfile/readarray, eval, builtin, hash, shopt, printf, command, lastpipe
   and synthetic traps. See [limits](COMPATIBILITY.md).

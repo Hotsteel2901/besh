@@ -1870,6 +1870,7 @@ char **expand_words_q(char **words, int *quoted, int *count) {
     int nresult = 0;
 
     for (int i = 0; i < *count; i++) {
+        if (!words[i]) break;
         int q = quoted ? quoted[i] : 0;
         /* Plain lexical words have no generated fields to split. */
         if (words[i] && *words[i] && !strpbrk(words[i], "\001\002\003$~\x60\\{*?[")) {

@@ -661,6 +661,15 @@ static ASTNode *parse_command(Lexer *l) {
             if (l->token_type == TOK_WORD) {
                 char *fname = sh_strdup(l->token_text);
                 lexer_next(l);
+                if (l->token_type == TOK_LPAREN) {
+                    if (lexer_next(l) != TOK_RPAREN) {
+                        l->syntax_error = 1;
+                        fprintf(stderr, "besh: expected ')' in function definition\n");
+                        free(fname);
+                        return NULL;
+                    }
+                    lexer_next(l);
+                }
                 return parse_funcdef(l, fname);
             }
             fprintf(stderr, "besh: expected function name\n");
@@ -1079,6 +1088,7 @@ static ASTNode *parse_case(Lexer *l) {
 static ASTNode *parse_funcdef(Lexer *l, char *name) {
     /* After "function name" or "name()", we expect { body; } */
     /* ( ) already consumed */
+    while (l->token_type == TOK_NEWLINE) lexer_next(l);
 
     ASTNode *node = ast_new(NODE_FUNCDEF);
     node->func_name = name;
@@ -1090,6 +1100,7 @@ static ASTNode *parse_funcdef(Lexer *l, char *name) {
         lexer_next(l);
     else {
         fprintf(stderr, "besh: expected '{' in function definition\n");
+        l->syntax_error = 1;
         node->func_body = NULL;
         return node;
     }
@@ -1100,9 +1111,9 @@ static ASTNode *parse_funcdef(Lexer *l, char *name) {
     if (l->token_type == TOK_RBRACE ||
         (l->token_type == TOK_WORD && strcmp(l->token_text, "}") == 0))
         lexer_next(l);
-    /* also accept TOK_RPAREN for compatibility */
-    else if (l->token_type == TOK_RPAREN) {
-        /* this shouldn't happen for { }, but handle gracefully */
+    else {
+        l->syntax_error = 1;
+        fprintf(stderr, "besh: expected '}' in function definition\n");
     }
 
     /* The definition is *not* registered here.  Parsing happens for the

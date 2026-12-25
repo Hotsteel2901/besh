@@ -76,6 +76,8 @@ for script in [
     'echo "$-"; set -ET; echo "$-"; set +hB; echo "$-"',
     'echo "\u0024{99999999999999999999999999}"',
     'test "$BASHPID" = "$$"; echo $?; echo "$LINENO"',
+    'f ()\n{\necho called\n}\necho ready\nf',
+    'function f()\n{ echo yes; }\nf',
     "hash cat; hash -t cat; hash -r",
     "builtin echo yes; eval 'echo hello'",
     "export TEST_VALUE=42; printenv TEST_VALUE > out; echo err >&2; cat out",
@@ -120,3 +122,12 @@ with tempfile.TemporaryDirectory() as work:
     p = subprocess.run([exe, script], capture_output=True, timeout=5)
     assert (p.returncode, p.stderr, p.stdout) == (0, b'', b'A'*86000 + b'\ndone\n')
     print('Long physical script line: PASS')
+    for header in ['f ()', 'f()', 'function f', 'function f()']:
+        script.write_text(header + '\n# keep this comment\n{\necho called\n}\necho ready\nf\n')
+        p = subprocess.run([exe, script], capture_output=True, timeout=5)
+        assert (p.returncode, p.stderr, p.stdout) == (0, b'', b'ready\ncalled\n'), (header, p)
+    print('Multiline function definitions: PASS (4)')
+
+rc, out, err, _ = run([exe], '[')
+assert rc == 2 and not out and b'missing' in err
+print('Missing bracket diagnostic: PASS')

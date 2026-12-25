@@ -947,8 +947,8 @@ static int declare_impl(int argc, char **argv, int is_local) {
                 Lexer *lx = lexer_new(inner);
                 char *toks[MAX_ARGS];
                 int qt[MAX_ARGS];
-                int nt = 0, t;
-                while ((t = lexer_next(lx)) == TOK_WORD && nt < MAX_ARGS - 1) {
+                int nt = 0;
+                while (lexer_next(lx) == TOK_WORD && nt < MAX_ARGS - 1) {
                     toks[nt] = sh_strdup(lx->token_text);
                     qt[nt] = lx->token_quoted;
                     nt++;
@@ -1031,8 +1031,8 @@ int builtin_readonly(int argc, char **argv) {
                 Lexer *lx = lexer_new(inner);
                 char *toks[MAX_ARGS];
                 int qt[MAX_ARGS];
-                int nt = 0, t;
-                while ((t = lexer_next(lx)) == TOK_WORD && nt < MAX_ARGS - 1) {
+                int nt = 0;
+                while (lexer_next(lx) == TOK_WORD && nt < MAX_ARGS - 1) {
                     toks[nt] = sh_strdup(lx->token_text);
                     qt[nt] = lx->token_quoted;
                     nt++;
@@ -2251,7 +2251,6 @@ int builtin_read(int argc, char **argv) {
             out[o++] = buf[k];
         }
         out[o] = '\0';
-        len = o;
         memcpy(buf, out, o + 1);
         free(out);
     }
@@ -2634,6 +2633,7 @@ static int db_evaluate(const char *cond) {
 }
 
 int builtin_test(int argc, char **argv) {
+    if (argc < 1 || !argv || !argv[0]) return 2;
     /* `[[ ... ]]`: the lexer passes the whole condition as one word
      * prefixed with \001 (see lex_double_bracket). */
     if (argc >= 1 && argv[0] && argv[0][0] == '\001') {
@@ -2652,13 +2652,12 @@ int builtin_test(int argc, char **argv) {
     char **effective_argv = argv + 1;
 
     if (is_bracket) {
-        if (effective_argc > 0 &&
+        if (effective_argc == 0 ||
             strcmp(effective_argv[effective_argc - 1], "]") != 0) {
             fprintf(stderr, "besh: [: missing `]'\n");
             return 2;
         }
         effective_argc--;            /* discard the closing `]` */
-        if (effective_argc < 0) effective_argc = 0;
     }
 
     if (effective_argc <= 0) {

@@ -33,3 +33,14 @@ Reference manuals: [Bash](https://www.gnu.org/software/bash/manual/bash.html),
 [Zsh](https://zsh.sourceforge.io/Doc/Release/),
 [Fish](https://fishshell.com/docs/current/),
 [POSIX shell](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html).
+
+### Real scripts · 实测脚本
+
+GNU Make rebuilt Besh with an absolute path to Besh as SHELL and compiler
+warnings as errors on Debian 13. The Debian Git completion script
+(`/usr/share/bash-completion/completions/git`) loads in Bash 5.2. Besh
+handles the multiline function headers but still exits 2 on the C-style
+`for ((…))` loop. Do not source a full Bash completion installation in Besh.
+
+实测可用 Besh 驱动 Make 构建本项目。Debian 的 Git 补全脚本仍在 C 风格
+循环处解析失败，内置 Git 候选词不能代替完整的 Bash 补全框架。

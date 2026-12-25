@@ -949,7 +949,6 @@ static void line_refresh(void) {
     /* clear the line and write the prompt */
     pos += snprintf(buf + pos, sizeof(buf) - pos, "\r\x1b[K%s", sh->prompt);
     em_write(sh->term_fd, buf, pos);
-    pos = 0;
 
     /* write the input (with fish-style syntax highlighting) */
     if (sh->opt_syntaxhighlight)
@@ -1082,6 +1081,18 @@ static void line_kill_word_back(void) {
 /* history navigation with fish-style prefix search:
  * if the current line is non-empty, ↑ recalls older commands that
  * start with it; once recalled, ↓ walks forward or restores. */
+static void restore_edit_line(const char *line) {
+    Shell *sh = shell_get();
+    if (!line) line = "";
+    size_t len = strlen(line);
+    if (len + 1 > (size_t)sh->line_cap) {
+        sh->line_cap = len + 1;
+        sh->line_buf = sh_realloc(sh->line_buf, len + 1);
+    }
+    memcpy(sh->line_buf, line, len + 1);
+    sh->line_len = sh->line_pos = len;
+}
+
 static void history_up(void) {
     Shell *sh = shell_get();
     if (sh->nhist == 0) return;
@@ -1100,9 +1111,7 @@ static void history_up(void) {
             strncmp(sh->history[i], sh->hist_search,
                     strlen(sh->hist_search)) == 0) {
             sh->hist_pos = i;
-            strncpy(sh->line_buf, sh->history[i], sh->line_cap - 1);
-            sh->line_len = strlen(sh->line_buf);
-            sh->line_pos = sh->line_len;
+            restore_edit_line(sh->history[i]);
             return;
         }
         i--;
@@ -1120,18 +1129,14 @@ static void history_down(void) {
             if (strncmp(sh->history[i], sh->hist_search,
                         strlen(sh->hist_search)) == 0) {
                 sh->hist_pos = i;
-                strncpy(sh->line_buf, sh->history[i], sh->line_cap - 1);
-                sh->line_len = strlen(sh->line_buf);
-                sh->line_pos = sh->line_len;
+                restore_edit_line(sh->history[i]);
                 return;
             }
             i++;
         }
         /* walked past all matches — restore the typed line */
         sh->hist_pos = sh->nhist;
-        strncpy(sh->line_buf, sh->history[sh->nhist], sh->line_cap - 1);
-        sh->line_len = strlen(sh->line_buf);
-        sh->line_pos = sh->line_len;
+        restore_edit_line(sh->history[sh->nhist]);
         free(sh->hist_search);
         sh->hist_search = NULL;
         return;
@@ -1140,13 +1145,11 @@ static void history_down(void) {
     if (i == sh->nhist) {
         /* restore the line typed before browsing */
         sh->hist_pos = i;
-        strncpy(sh->line_buf, sh->history[sh->nhist], sh->line_cap - 1);
+        restore_edit_line(sh->history[sh->nhist]);
     } else {
         sh->hist_pos = i;
-        strncpy(sh->line_buf, sh->history[i], sh->line_cap - 1);
+        restore_edit_line(sh->history[i]);
     }
-    sh->line_len = strlen(sh->line_buf);
-    sh->line_pos = sh->line_len;
 }
 
 static void history_search_reset(void) {
@@ -1358,7 +1361,7 @@ static int reverse_search(void) {
     char pattern[MAX_LINE] = "";
     int plen = 0;
     char *saved = sh_strdup(sh->line_buf);
-    int cur = sh->nhist;      /* current match index (== nhist: no match) */
+    int cur;                  /* current match index (== nhist: no match) */
     /* Where the next search starts, scanning downwards.  Editing the pattern
      * restarts from the newest entry; Ctrl-R resumes just above the current
      * match.  Keeping this in a variable (rather than re-deriving `cur` at
@@ -1386,27 +1389,24 @@ static int reverse_search(void) {
             pos += snprintf(buf + pos, sizeof(buf) - pos, "%s", sh->history[cur]);
         else
             pos += snprintf(buf + pos, sizeof(buf) - pos, "%s", saved);
-        em_write(sh->term_fd, buf, pos);
+        em_write(sh->term_fd, buf, strnlen(buf, sizeof(buf)));
 
         int key = read_key();
+        if (key == -1) { free(saved); return 0; }
         if (key == -2) continue;   /* unmapped escape: redraw and wait */
 
         if (key == '\r' || key == '\n') {       /* accept */
             em_write(sh->term_fd, "\r\n", 2);
             if (cur < sh->nhist) {
-                strncpy(sh->line_buf, sh->history[cur], sh->line_cap - 1);
+                restore_edit_line(sh->history[cur]);
             } else {
-                strncpy(sh->line_buf, saved, sh->line_cap - 1);
+                restore_edit_line(saved);
             }
-            sh->line_len = strlen(sh->line_buf);
-            sh->line_pos = sh->line_len;
             free(saved);
             return 1;
         }
         if (key == 7 || key == 3 || key == 27) {/* Ctrl-G/Ctrl-C/ESC: cancel */
-            strncpy(sh->line_buf, saved, sh->line_cap - 1);
-            sh->line_len = strlen(saved);
-            sh->line_pos = sh->line_len;
+            restore_edit_line(saved);
             free(saved);
             line_refresh();
             return 0;
@@ -1417,11 +1417,9 @@ static int reverse_search(void) {
             continue;
         }
         if (key == 127 || key == 8 || key == '\b') { /* backspace */
-            if (plen > 0) pattern[--plen] = '\0';
+            if (plen > 0) { plen = utf8_prev_index(pattern, plen); pattern[plen] = '\0'; }
             else {                              /* empty → cancel */
-                strncpy(sh->line_buf, saved, sh->line_cap - 1);
-                sh->line_len = strlen(saved);
-                sh->line_pos = sh->line_len;
+                restore_edit_line(saved);
                 free(saved);
                 line_refresh();
                 return 0;
@@ -1429,7 +1427,7 @@ static int reverse_search(void) {
             search_from = sh->nhist;   /* pattern changed → search afresh */
             continue;
         }
-        if (key >= 32 && key < 127) {           /* printable */
+        if (key >= 32 && key <= 255 && key != 127) {
             if (plen < (int)sizeof(pattern) - 1)
                 pattern[plen++] = (char)key;
             pattern[plen] = '\0';
@@ -1722,6 +1720,31 @@ static void incompleteness_word(const char *w,
     *last_op = 0;
 }
 
+/* A newline after "name ()" or "function name" belongs to the
+ * definition. Never hand the brace group to a second standalone parse. */
+static int waiting_for_function_body(const char *input) {
+    if (!strchr(input, '(') && !strstr(input, "function")) return 0;
+    Lexer *l = lexer_new(input);
+    l->quiet = 1;
+    int type = lexer_next(l);
+    int keyword = type == TOK_WORD && !strcmp(l->token_text, "function");
+    if (keyword) type = lexer_next(l);
+    int pending = 0;
+    if (type == TOK_WORD && !l->token_quoted) {
+        type = lexer_next(l);
+        if (type == TOK_LPAREN && lexer_next(l) == TOK_RPAREN)
+            pending = 1;
+        else if (keyword && (type == TOK_EOF || type == TOK_NEWLINE))
+            pending = 1;
+        if (pending) {
+            do { type = lexer_next(l); } while (type == TOK_NEWLINE);
+            pending = type == TOK_EOF && !l->syntax_error;
+        }
+    }
+    lexer_free(l);
+    return pending;
+}
+
 int sh_input_incomplete(const char *input) {
     if (!input) return 0;
     int n = (int)strlen(input);
@@ -1942,6 +1965,7 @@ int sh_input_incomplete(const char *input) {
              strcmp(last_word, "elif") == 0 ||
              strcmp(last_word, "in")   == 0) verdict = 1;
 
+    if (!verdict && waiting_for_function_body(input)) verdict = 1;
     free(hd_delim);
     free(hd_strip);
     return verdict;

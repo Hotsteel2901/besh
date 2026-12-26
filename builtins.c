@@ -1790,7 +1790,11 @@ static void run_comp_func(const char *func, const char *prefix, CandList *l) {
             cand_add_filtered(l, w, prefix);
         free(cr);
     } else {
-        rewind(file);
+        if (fseek(file, 0, SEEK_SET) != 0) {
+            perror("besh: reading completion output");
+            fclose(file);
+            return;
+        }
         char buf[MAX_LINE];
         while (fgets(buf, sizeof buf, file)) {
             buf[strcspn(buf, "\r\n")] = 0;

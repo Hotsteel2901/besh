@@ -38,6 +38,7 @@ def check(script, ref=('bash', '--norc', '--noprofile'), mode='bash'):
 
 
 for script in [
+    "if ! false 2>/dev/null; then echo negated; fi",
     r"echo $'hello\nworld\t\x41\101'",
     'x=abc; cat <<< "$x"',
     'read -r a b <<< "first second"; echo "$b"',

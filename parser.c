@@ -151,6 +151,7 @@ void ast_free(ASTNode *node) {
         ast_free(node->left);
         ast_free(node->right);
         break;
+    case NODE_NOT:
     case NODE_BG:
         ast_free(node->left);
         break;

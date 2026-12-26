@@ -749,7 +749,7 @@ static int execute_simple(ASTNode *node, int background_child) {
         }
         free(value);
     }
-    if (sh->exit_request) {
+    if (sh->exit_request || (expanded_argc && (!expanded_argv || !expanded_argv[0]))) {
         restore_bindings(saved, bound);
         var_free_list(expanded_argv, expanded_argc);
         return 1;

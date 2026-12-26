@@ -13,6 +13,7 @@ git clone https://github.com/Hotsteel2901/besh.git
 cd besh
 make -j2
 ./besh -c 'echo {05..1..2}'
+./besh -c 'for ((i=0; i<3; i++)); do echo "$i"; done'
 ./besh
 ~~~
 

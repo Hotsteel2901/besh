@@ -66,6 +66,7 @@ typedef enum {
     NODE_BRACEGROUP,      /* { child; }  (same shell)           */
     NODE_NOT,             /* ! child                            */
     NODE_FUNCDEF,         /* name() { body; }                   */
+    NODE_ARITH, NODE_ARITH_FOR,
     NODE_FOR,             /* for var in list; do body; done     */
     NODE_WHILE,           /* while cond; do body; done          */
     NODE_IF,              /* if cond; then body; [elif...] fi   */
@@ -224,7 +225,7 @@ typedef struct CompSpec {
     char            *wordlist;  /* -W 'list'                          */
     char            *func;      /* -F funcname                        */
     char            *action;    /* -A type (command/builtin/file/...) */
-    int nospace, fallback;
+    int nospace, fallback, bashdefault;
     struct CompSpec *next;
 } CompSpec;
 
@@ -320,6 +321,7 @@ typedef struct Shell {
     int          opt_braceexpand, opt_hashall, opt_nullglob, opt_dotglob;
     int          opt_errtrace, opt_functrace, function_depth;
     char        *events[4];
+    unsigned arith_depth;
     int          opt_nounset;    /* set -u: error on unset variable */
     int          opt_pipefail;   /* set -o pipefail: pipeline status */
     int          in_condition;   /* >0 while evaluating if/while/until
@@ -509,6 +511,8 @@ int  abbr_erase(const char *name);
 /* -------------------------------------------------------------------
  *  expand.c
  * ------------------------------------------------------------------- */
+int arithmetic_eval(const char *source, long empty, long *result);
+const char *arithmetic_end(const char *s);
 char  *expand_string(const char *str);
 /* expand without word splitting / brace / pathname expansion —
  * the result is exactly one word (used by [[ ]], case, assignments) */
@@ -625,6 +629,8 @@ void history_read(void);                 /* history -r                   */
 void history_write(void);                /* history -w                   */
 
 /* --- programmable completion (implemented in builtins.c) --- */
+const char *developer_words(const char *command);
+void invoke_completion(const char *func, const char *prefix);
 CompSpec   *compspec_find(const char *name);
 int         compspec_add(const char *name, const char *wordlist,
                          const char *func, const char *action);

@@ -984,220 +984,6 @@ static char *command_substitute(const char *cmd) {
     return result;
 }
 
-/* ---- arithmetic expansion: recursive-descent evaluator ----------
- * Precedence, lowest first (C-like, matching bash):
- *   ,   ?:   ||   &&   |   ^   &   ==  !=   <  <= >  >=
- *   <<  >>   +  -   *  /  %   **   unary + - ! ~   primary
- * The old evaluator only understood + - * / % and stopped at the first
- * comparison, so `$((1<2))` yielded 1 and leaked `<2))` as literal text.
- */
-static void arith_skip(const char **p) {
-    while (**p == ' ' || **p == '\t') (*p)++;
-}
-
-static long arith_comma(const char **p);
-
-static long arith_primary(const char **p) {
-    arith_skip(p);
-    if (**p == '(') {
-        (*p)++;
-        long v = arith_comma(p);
-        arith_skip(p);
-        if (**p == ')') (*p)++;
-        return v;
-    }
-    if (**p == '-') { (*p)++; return (long)(0UL - (unsigned long)arith_primary(p)); }
-    if (**p == '+') { (*p)++; return  arith_primary(p); }
-    if (**p == '!') { (*p)++; return !arith_primary(p); }
-    if (**p == '~') { (*p)++; return ~arith_primary(p); }
-
-    /* number literal (decimal, hex, octal) */
-    if (**p >= '0' && **p <= '9') {
-        char *end;
-        long v = strtol(*p, &end, 0);
-        *p = end;
-        return v;
-    }
-
-    /* variable name → look up and convert to integer */
-    char name[256];
-    int nlen = 0;
-    const char *save = *p;
-    while ((**p >= 'a' && **p <= 'z') || (**p >= 'A' && **p <= 'Z') ||
-           (**p >= '0' && **p <= '9') || **p == '_') {
-        if (nlen < 255) name[nlen++] = **p;
-        (*p)++;
-    }
-    name[nlen] = '\0';
-    if (nlen > 0) {
-        char *val = sh_getenv(name);
-        if (val && *val) return strtol(val, NULL, 0);
-        return 0;
-    }
-    *p = save;
-    if (**p) (*p)++;        /* unknown char — consume so we always advance */
-    return 0;
-}
-
-/* ** (right-associative, binds tighter than unary on the left) */
-static long arith_pow(const char **p) {
-    long v = arith_primary(p);
-    arith_skip(p);
-    if ((*p)[0] == '*' && (*p)[1] == '*') {
-        *p += 2;
-        long e = arith_pow(p);            /* right associative */
-        if (e < 0) return 0;
-        unsigned long r = 1, base = (unsigned long)v;
-        for (; e; e >>= 1) {
-            if (e & 1) r *= base;
-            base *= base;
-        }
-        return (long)r;
-    }
-    return v;
-}
-
-static long arith_mul(const char **p) {
-    long v = arith_pow(p);
-    for (;;) {
-        arith_skip(p);
-        if      (**p == '*') { (*p)++; v = (long)((unsigned long)v * (unsigned long)arith_pow(p)); }
-        else if (**p == '/') { (*p)++; long r = arith_pow(p); v = !r ? 0 : (v == LONG_MIN && r == -1) ? LONG_MIN : v / r; }
-        else if (**p == '%') { (*p)++; long r = arith_pow(p); v = (r && r != -1) ? v % r : 0; }
-        else break;
-    }
-    return v;
-}
-
-static long arith_add(const char **p) {
-    long v = arith_mul(p);
-    for (;;) {
-        arith_skip(p);
-        if (**p == '+') { (*p)++; v = (long)((unsigned long)v + (unsigned long)arith_mul(p)); }
-        else if (**p == '-') { (*p)++; v = (long)((unsigned long)v - (unsigned long)arith_mul(p)); }
-        else break;
-    }
-    return v;
-}
-
-static long arith_shift(const char **p) {
-    long v = arith_add(p);
-    for (;;) {
-        arith_skip(p);
-        if ((*p)[0] == '<' && (*p)[1] == '<') { *p += 2; v = (long)((unsigned long)v << ((unsigned long)arith_add(p) % (sizeof(long)*CHAR_BIT))); }
-        else if ((*p)[0] == '>' && (*p)[1] == '>') { *p += 2; v >>= (unsigned long)arith_add(p) % (sizeof(long)*CHAR_BIT); }
-        else break;
-    }
-    return v;
-}
-
-static long arith_rel(const char **p) {
-    long v = arith_shift(p);
-    for (;;) {
-        arith_skip(p);
-        if ((*p)[0] == '<' && (*p)[1] == '=') { *p += 2; v = (v <= arith_shift(p)); }
-        else if ((*p)[0] == '>' && (*p)[1] == '=') { *p += 2; v = (v >= arith_shift(p)); }
-        else if ((*p)[0] == '<' && (*p)[1] != '<' && (*p)[1] != '=') { (*p)++; v = (v <  arith_shift(p)); }
-        else if ((*p)[0] == '>' && (*p)[1] != '>' && (*p)[1] != '=') { (*p)++; v = (v >  arith_shift(p)); }
-        else break;
-    }
-    return v;
-}
-
-static long arith_eq(const char **p) {
-    long v = arith_rel(p);
-    for (;;) {
-        arith_skip(p);
-        if ((*p)[0] == '=' && (*p)[1] == '=') { *p += 2; v = (v == arith_rel(p)); }
-        else if ((*p)[0] == '!' && (*p)[1] == '=') { *p += 2; v = (v != arith_rel(p)); }
-        else break;
-    }
-    return v;
-}
-
-static long arith_band(const char **p) {
-    long v = arith_eq(p);
-    for (;;) {
-        arith_skip(p);
-        if (**p == '&' && (*p)[1] != '&') { (*p)++; v &= arith_eq(p); }
-        else break;
-    }
-    return v;
-}
-
-static long arith_bxor(const char **p) {
-    long v = arith_band(p);
-    for (;;) {
-        arith_skip(p);
-        if (**p == '^') { (*p)++; v ^= arith_band(p); }
-        else break;
-    }
-    return v;
-}
-
-static long arith_bor(const char **p) {
-    long v = arith_bxor(p);
-    for (;;) {
-        arith_skip(p);
-        if (**p == '|' && (*p)[1] != '|') { (*p)++; v |= arith_bxor(p); }
-        else break;
-    }
-    return v;
-}
-
-/* && and || yield 1/0 like bash; both sides are evaluated (no short circuit
- * needed for correctness here, but bash does short-circuit — honour it for
- * side-effect-free expressions it is unobservable either way). */
-static long arith_land(const char **p) {
-    long v = arith_bor(p);
-    for (;;) {
-        arith_skip(p);
-        if ((*p)[0] == '&' && (*p)[1] == '&') {
-            *p += 2;
-            long r = arith_bor(p);
-            v = (v && r) ? 1 : 0;
-        } else break;
-    }
-    return v;
-}
-
-static long arith_lor(const char **p) {
-    long v = arith_land(p);
-    for (;;) {
-        arith_skip(p);
-        if ((*p)[0] == '|' && (*p)[1] == '|') {
-            *p += 2;
-            long r = arith_land(p);
-            v = (v || r) ? 1 : 0;
-        } else break;
-    }
-    return v;
-}
-
-static long arith_ternary(const char **p) {
-    long c = arith_lor(p);
-    arith_skip(p);
-    if (**p == '?') {
-        (*p)++;
-        long a = arith_comma(p);
-        arith_skip(p);
-        if (**p == ':') (*p)++;
-        long b = arith_comma(p);
-        return c ? a : b;
-    }
-    return c;
-}
-
-static long arith_comma(const char **p) {
-    long v = arith_ternary(p);
-    for (;;) {
-        arith_skip(p);
-        if (**p == ',') { (*p)++; v = arith_ternary(p); }
-        else break;
-    }
-    return v;
-}
-
 /* ---- full string expansion (variables, command sub, arithmetic) - */
 char *expand_string(const char *str) {
     if (!str) return sh_strdup("");
@@ -1239,10 +1025,17 @@ char *expand_string(const char *str) {
         /* arithmetic expansion: $(( ... )) */
         if (*p == '$' && *(p+1) == '(' && *(p+2) == '(') {
             p += 3;                       /* skip '$((' */
-            long val = arith_comma(&p);
-            arith_skip(&p);
-            if (*p == ')') p++;          /* skip first ')' */
-            if (*p == ')') p++;          /* skip second ')' */
+            const char *end = arithmetic_end(p);
+            long val = 0;
+            char *expr = end ? sh_strndup(p, end - p) : NULL;
+            if (!end || arithmetic_eval(expr, 0, &val) < 0) {
+                free(expr);
+                free(buf);
+                shell_get()->exit_request = 1;
+                return sh_strdup("");
+            }
+            free(expr);
+            p = end + 2;
             char numbuf[32];
             int elen = snprintf(numbuf, sizeof(numbuf), "%ld", val);
             while (blen + elen + 2 >= bcap) { bcap *= 2; buf = sh_realloc(buf, bcap); }

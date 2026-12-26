@@ -12,7 +12,8 @@ an isolated runner because some original cases use fixed /tmp paths.
   owns token_text up to the next token or lexer_free.
 * parser.c builds and frees AST nodes. The evaluator borrows words and owns
   the expanded vector. Function bodies live in the shell registry.
-* expand.c implements substitutions, arithmetic, field creation, brace products
+* arithmetic.c evaluates scalar expressions for expansions, commands and loops.
+* expand.c implements substitutions, field creation, brace products
   and path traversal. Specific child PIDs belong to their waiters.
 * executor.c handles lists, condition context, pipelines, jobs and descriptor
   restoration. Small documents use a pipe and larger documents a temporary file.

@@ -200,9 +200,8 @@ int builtin_mapfile(int argc, char **argv) {
     return 0;
 }
 
-void editor_defaults(void) {
-    static const struct { const char *name, *words; } tools[] = {
-        {"git", "add branch checkout clone commit diff fetch log merge pull push rebase restore show stash status switch tag"},
+static const struct { const char *name, *words; } tools[] = {
+        {"git", "add branch checkout cherry cherry-pick clone commit diff fetch log merge pull push rebase restore show stash status switch tag"},
         {"ssh", "-A -F -i -J -L -o -p -R -T -v -X"},
         {"docker", "build compose exec images inspect logs network ps pull push run stop volume"},
         {"podman", "build exec images inspect logs network pod ps pull push run stop volume"},
@@ -213,7 +212,15 @@ void editor_defaults(void) {
         {"paru", "-Q -R -S -Si -Ss -Syu -U"},
         {"apt", "install list policy remove search show update upgrade"},
         {"systemctl", "daemon-reload disable enable is-active list-units reload restart start status stop"},
-    };
+};
+
+const char *developer_words(const char *command) {
+    for (size_t i = 0; i < sizeof(tools)/sizeof(*tools); i++)
+        if (!strcmp(command, tools[i].name)) return tools[i].words;
+    return NULL;
+}
+
+void editor_defaults(void) {
     for (size_t i = 0; i < sizeof(tools)/sizeof(*tools); i++) {
         compspec_add(tools[i].name, tools[i].words, NULL, NULL);
         compspec_find(tools[i].name)->fallback = 1;

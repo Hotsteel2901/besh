@@ -196,6 +196,13 @@ o = run_session([b"echo abc\r"],rc_lines=['preexec() { echo "seen=$1"; }'])
 check("preexec receives unevaluated line", "\nseen=echo abc\n" in o, repr(o[-300:]))
 o = run_session([b"\r"], rc_lines=['PROMPT="%n%n%n%"', 'USER='+'x'*3000])
 check("oversized prompt stays responsive", o.count("x"*8000) >= 2, repr(o[-200:]))
+o = run_session([b"ctx prev al\t", b"\x03"],
+                rc_lines=['_ctx(){ COMPREPLY=("alpha-$1-$2-$3-$COMP_CWORD" other); }',
+                          'complete -F _ctx ctx'])
+check("Tab passes completion context and array results", "alpha-ctx-al-prev-2" in o, repr(o[-260:]))
+o = run_session([b"git chec\t", b"\x03"],
+                rc_lines=['_empty(){ return 1; }','complete -o bashdefault -F _empty git'])
+check("developer fallback after empty completion", "checkout" in o, repr(o[-250:]))
 print()
 print("interactive: PASS=%d FAIL=%d" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

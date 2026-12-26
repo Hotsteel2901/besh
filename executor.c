@@ -535,6 +535,47 @@ static int call_shell_function(Function *fn, int argc, char **argv) {
     return ret;
 }
 
+/* Completion input is data, never a command string. Preserve Besh's $1
+ * prefix convention for standalone compgen. Tab also provides Bash's
+ * command/current/previous arguments and COMP_* word context. */
+void invoke_completion(const char *func, const char *prefix) {
+    Function *fn = exec_func_lookup(func);
+    if (!fn) return;
+    Shell *sh = shell_get();
+    int status = sh->exit_status;
+    char *args[] = {(char *)prefix, (char *)prefix, ""};
+    int n = 0;
+    if (sh->line_buf && sh->line_pos > 0) {
+        char *line = sh_strndup(sh->line_buf, sh->line_pos);
+        Lexer *lx = lexer_new(line);
+        lx->quiet = 1;
+        var_array_clear("COMP_WORDS");
+        while (lexer_next(lx) != TOK_EOF && !lx->syntax_error) {
+            if (lx->token_type == TOK_WORD) var_array_set("COMP_WORDS", n++, lx->token_text);
+            else if (lx->token_type == TOK_PIPE || lx->token_type == TOK_SEMI ||
+                     lx->token_type == TOK_AND || lx->token_type == TOK_OR) {
+                var_array_clear("COMP_WORDS");
+                n = 0;
+            }
+        }
+        lexer_free(lx);
+        free(line);
+        sh_setenv("COMP_LINE", sh->line_buf, 0);
+        char num[32];
+        snprintf(num, sizeof num, "%d", sh->line_pos);
+        sh_setenv("COMP_POINT", num, 0);
+        snprintf(num, sizeof num, "%d", n ? n-1 : 0);
+        sh_setenv("COMP_CWORD", num, 0);
+        if (n > 1) {
+            args[0] = var_array_get("COMP_WORDS", 0, NULL);
+            args[2] = var_array_get("COMP_WORDS", n-2, NULL);
+        }
+    }
+    call_shell_function(fn, n > 1 ? 3 : 1, args);
+    if (n > 1) { free(args[0]); free(args[2]); }
+    sh->exit_status = status;
+}
+
 void run_hook(const char *name, const char *argument) {
     static int busy;
     if (busy) return;
@@ -636,72 +677,92 @@ static void exec_array_literal(const char *word, int export_flag) {
     free(namepart);
 }
 
-/* ---- execute a single simple command ------------------------- */
+/* A temporary binding must restore both the shell variable and the process
+ * environment. A name may occur more than once, so unwind in reverse order. */
+typedef struct {
+    char *name, *value, *env;
+    int exported;
+} Binding;
+
+static Var *find_binding(Shell *sh, const char *name) {
+    for (int i = 0; i < sh->nvars; i++)
+        if (!strcmp(sh->vars[i].name, name)) return &sh->vars[i];
+    return NULL;
+}
+
+static void restore_bindings(Binding *saved, int count) {
+    if (!saved) return;
+    while (count) {
+        Binding *b = &saved[--count];
+        if (b->value) {
+            sh_setenv(b->name, b->value, b->exported);
+            Var *v = find_binding(shell_get(), b->name);
+            if (v) v->exported = b->exported;
+        } else sh_unsetenv(b->name);
+        if (b->env) setenv(b->name, b->env, 1);
+        else unsetenv(b->name);
+        if (!strcmp(b->name, "PATH")) hash_reset();
+        free(b->env);
+        free(b->value);
+        free(b->name);
+    }
+    free(saved);
+}
+
+static int push_compound_redirs(Redir *, int *, int *, int *);
+static void pop_compound_redirs(int, int, int);
+
+/* Determine assignments from source words, before a substitution can
+ * synthesize a NAME= prefix. Expand their values one at a time without
+ * splitting or globbing, after the command arguments have been expanded. */
 static int execute_simple(ASTNode *node, int background_child) {
     if (!node || node->type != NODE_COMMAND) return 1;
-    if (node->argc == 0) return 0;
-
     Shell *sh = shell_get();
-
-    /* a lone array literal is a complete assignment */
-    if (node->argc == 1 && is_array_literal(node->argv[0])) {
-        exec_array_literal(node->argv[0], sh->opt_allexport);
-        sh->exit_status = 0;
-        return 0;
-    }
-
-    /* ---- expand variables, braces and globs in all arguments ---- */
     sh->sub_status = 0;
-    int expanded_argc = node->argc;
-    /* Expansion only borrows the AST strings and owns its result. */
-    char **expanded_argv = expand_words_q(node->argv, node->argv_quoted, &expanded_argc);
-
-    if (sh->exit_request) {
-        var_free_list(expanded_argv, expanded_argc);
-        return 1;
-    }
-
-    /* ---- detect leading variable assignments (NAME=value ...) ---- */
     int n_assign = 0;
-    while (n_assign < expanded_argc && is_assignment(expanded_argv[n_assign]))
-        n_assign++;
-
-    int cmd_start = n_assign;  /* index of first non-assignment word */
-
-    if (n_assign >= expanded_argc) {
-        /* Assignment-only commands return the last substitution status. */
-        int ret = sh->sub_status;
-        for (int i = 0; i < n_assign; i++) {
-            int op;
-            int n = assign_prefix_len(expanded_argv[i], &op);
-            char *nm = sh_strndup(expanded_argv[i], n - 1 - (op ? 1 : 0));
-            sh_assign(nm, expanded_argv[i] + n, sh->opt_allexport, op);
-            free(nm);
+    while (n_assign < node->argc && is_assignment(node->argv[n_assign])) n_assign++;
+    int expanded_argc = node->argc - n_assign;
+    char **expanded_argv = expanded_argc ? expand_words_q(node->argv + n_assign,
+        node->argv_quoted ? node->argv_quoted + n_assign : NULL, &expanded_argc) : NULL;
+    Binding *saved = expanded_argc && n_assign ? sh_malloc(n_assign * sizeof *saved) : NULL;
+    int bound = 0;
+    for (int i = 0; i < n_assign && !sh->exit_request; i++) {
+        const char *word = node->argv[i];
+        if (!expanded_argc && is_array_literal(word)) {
+            exec_array_literal(word, sh->opt_allexport);
+            continue;
         }
-        sh->exit_status = ret;
-        for (int j = 0; j < expanded_argc; j++) free(expanded_argv[j]);
-        free(expanded_argv);
-        return ret;
+        int op;
+        int n = assign_prefix_len(word, &op);
+        char *name = sh_strndup(word, n - 1 - op);
+        char *value = expand_string_no_split(word + n);
+        if (sh->exit_request) { free(name); free(value); break; }
+        if (saved) {
+            Var *v = find_binding(sh, name);
+            const char *env = getenv(name);
+            saved[bound++] = (Binding){name, v && v->value ? sh_strdup(v->value) : NULL,
+                                       env ? sh_strdup(env) : NULL, v && v->exported};
+            sh_setenv(name, value, 1);
+        } else {
+            sh_assign(name, value, sh->opt_allexport, op);
+            free(name);
+        }
+        free(value);
     }
-
-    if (!expanded_argv[cmd_start]) {
+    if (sh->exit_request) {
+        restore_bindings(saved, bound);
         var_free_list(expanded_argv, expanded_argc);
         return 1;
     }
-
-    /* prefix assignments: temporarily set env for the command */
-    if (n_assign > 0) {
-        for (int i = 0; i < n_assign; i++) {
-            char *eq = strchr(expanded_argv[i], '=');
-            *eq = '\0';
-            setenv(expanded_argv[i], eq + 1, 1);
-            *eq = '=';
-        }
+    if (!expanded_argc) {
+        int in, out, err;
+        int rc = push_compound_redirs(node->redirs, &in, &out, &err);
+        pop_compound_redirs(in, out, err);
+        free(expanded_argv);
+        return sh->exit_status = rc < 0 ? 1 : sh->sub_status;
     }
-
-    /* ---- effective argv starts after assignments ---- */
-    char **cmd_argv = expanded_argv + cmd_start;
-    int cmd_argc = expanded_argc - cmd_start;
+    char **cmd_argv = expanded_argv;
+    int cmd_argc = expanded_argc;
 
     /* first, check if it's a shell function */
     Function *fn = exec_func_lookup(cmd_argv[0]);
@@ -816,16 +877,7 @@ static int execute_simple(ASTNode *node, int background_child) {
             if (saved_stdin >= 0)  { dup2(saved_stdin, STDIN_FILENO); close(saved_stdin); }
             if (saved_stdout >= 0) { dup2(saved_stdout, STDOUT_FILENO); close(saved_stdout); }
             if (saved_stderr >= 0) { dup2(saved_stderr, STDERR_FILENO); close(saved_stderr); }
-            if (n_assign > 0) {
-                for (int i2 = 0; i2 < n_assign; i2++) {
-                    char *eq = strchr(expanded_argv[i2], '=');
-                    *eq = '\0';
-                    char *old = sh_getenv(expanded_argv[i2]);
-                    if (old) setenv(expanded_argv[i2], old, 1);
-                    else unsetenv(expanded_argv[i2]);
-                    *eq = '=';
-                }
-            }
+            restore_bindings(saved, bound);
             for (int j = 0; j < expanded_argc; j++) free(expanded_argv[j]);
             free(expanded_argv);
             sh->exit_status = 1;
@@ -842,16 +894,7 @@ static int execute_simple(ASTNode *node, int background_child) {
         if (saved_stderr >= 0) { dup2(saved_stderr, STDERR_FILENO); close(saved_stderr); }
 
         /* restore env from prefix assignments */
-        if (n_assign > 0) {
-            for (int i = 0; i < n_assign; i++) {
-                char *eq = strchr(expanded_argv[i], '=');
-                *eq = '\0';
-                char *old = sh_getenv(expanded_argv[i]);
-                if (old) setenv(expanded_argv[i], old, 1);
-                else unsetenv(expanded_argv[i]);
-                *eq = '=';
-            }
-        }
+        restore_bindings(saved, bound);
 
         sh->exit_status = ret;
         for (int j = 0; j < expanded_argc; j++) free(expanded_argv[j]);
@@ -869,14 +912,7 @@ static int execute_simple(ASTNode *node, int background_child) {
         if (stat(cmd_argv[0], &st) == 0 && S_ISDIR(st.st_mode)) {
             int r = cd_to(cmd_argv[0]);
             /* restore env from prefix assignments */
-            for (int i2 = 0; i2 < n_assign; i2++) {
-                char *eq = strchr(expanded_argv[i2], '=');
-                *eq = '\0';
-                char *old = sh_getenv(expanded_argv[i2]);
-                if (old) setenv(expanded_argv[i2], old, 1);
-                else unsetenv(expanded_argv[i2]);
-                *eq = '=';
-            }
+            restore_bindings(saved, bound);
             for (int j = 0; j < expanded_argc; j++) free(expanded_argv[j]);
             free(expanded_argv);
             sh->exit_status = r;
@@ -895,16 +931,7 @@ static int execute_simple(ASTNode *node, int background_child) {
     char *cnf_path = cnf ? resolve_path(cmd_argv[0]) : NULL;
     if (cnf && !cnf_path) {
         int r = call_shell_function(cnf, cmd_argc, cmd_argv);
-        if (n_assign > 0) {
-            for (int i2 = 0; i2 < n_assign; i2++) {
-                char *eq = strchr(expanded_argv[i2], '=');
-                *eq = '\0';
-                char *old = sh_getenv(expanded_argv[i2]);
-                if (old) setenv(expanded_argv[i2], old, 1);
-                else unsetenv(expanded_argv[i2]);
-                *eq = '=';
-            }
-        }
+        restore_bindings(saved, bound);
         for (int j = 0; j < expanded_argc; j++) free(expanded_argv[j]);
         free(expanded_argv);
         return r;
@@ -919,6 +946,7 @@ static int execute_simple(ASTNode *node, int background_child) {
     if (pid < 0) {
         perror("besh: fork");
         free(resolved);
+        restore_bindings(saved, bound);
         for (int j = 0; j < expanded_argc; j++) free(expanded_argv[j]);
         free(expanded_argv);
         return 1;
@@ -951,16 +979,7 @@ static int execute_simple(ASTNode *node, int background_child) {
     int ret = wait_for_pid(pid);
 
     /* restore env from prefix assignments */
-    if (n_assign > 0) {
-        for (int i = 0; i < n_assign; i++) {
-            char *eq = strchr(expanded_argv[i], '=');
-            *eq = '\0';
-            char *old = sh_getenv(expanded_argv[i]);
-            if (old) setenv(expanded_argv[i], old, 1);
-            else unsetenv(expanded_argv[i]);
-            *eq = '=';
-        }
-    }
+    restore_bindings(saved, bound);
 
     sh->exit_status = ret;
     for (int j = 0; j < expanded_argc; j++) free(expanded_argv[j]);
@@ -1297,6 +1316,8 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
     int cr_in = -1, cr_out = -1, cr_err = -1;
     int cr_active = 0;
     switch (node->type) {
+    case NODE_ARITH:
+    case NODE_ARITH_FOR:
     case NODE_WHILE:
     case NODE_FOR:
     case NODE_IF:
@@ -1318,13 +1339,17 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
 
     switch (node->type) {
 
+    case NODE_ARITH:
     case NODE_COMMAND: {
         /* handle pipe_in / pipe_out for pipeline children */
         if (pipe_in)  { dup2(*pipe_in, STDIN_FILENO); close(*pipe_in); }
         if (pipe_out) { dup2(*pipe_out, STDOUT_FILENO); close(*pipe_out); }
         event_run(EV_DEBUG);
         if (!sh->running) return sh->exit_status;
-        ret = execute_command(node);
+        if (node->type == NODE_ARITH) {
+            long value;
+            ret = arithmetic_eval(node->argv[0], 0, &value) < 0 || !value;
+        } else ret = execute_command(node);
         if (sh->last_single_status != ret) {
             char code[24];
             snprintf(code, sizeof(code), "%d", ret);
@@ -1507,6 +1532,21 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
         break;
     }
 
+    case NODE_ARITH_FOR: {
+        long value;
+        if (arithmetic_eval(node->argv[0], 0, &value) < 0) { ret = 1; break; }
+        for (;;) {
+            if (arithmetic_eval(node->argv[1], 1, &value) < 0) { ret = 1; break; }
+            if (!value) break;
+            ret = execute_node_internal(node->body, NULL, NULL, 0);
+            psub_reap_nonblock();
+            if (!sh->running || sh->exit_request || sh->return_request) break;
+            if (sh->break_request) { sh->break_request = 0; break; }
+            sh->continue_request = 0;
+            if (arithmetic_eval(node->argv[2], 0, &value) < 0) { ret = 1; break; }
+        }
+        break;
+    }
     case NODE_FOR: {
         char *var_name = node->func_name;  /* variable name stored here */
         char **items = NULL;
@@ -1538,6 +1578,7 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
         for (int i = 0; i < nitems; i++) {
             sh_setenv(var_name, items[i], 0);
             ret = execute_node_internal(node->body, NULL, NULL, 0);
+            psub_reap_nonblock();
             if (!sh->running || sh->exit_request || sh->return_request) break;
             if (sh->break_request) {
                 sh->break_request = 0;
@@ -1547,10 +1588,6 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
                 sh->continue_request = 0;
                 continue;
             }
-            /* `continue` above jumps past this, but the substitution the
-             * body created is already recorded; reclaim it here (and on
-             * the fall-through path) so the loop does not accumulate. */
-            psub_reap_nonblock();
         }
         for (int i = 0; i < nitems; i++) free(items[i]);
         free(items);
@@ -1568,6 +1605,7 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
             else          { if (cond_ret != 0) break; }
             if (sh->exit_request) break;
             ret = execute_node_internal(node->body, NULL, NULL, 0);
+            psub_reap_nonblock();
             if (!sh->running || sh->exit_request || sh->return_request) break;
             if (sh->exit_request) break;
             if (sh->break_request) {
@@ -1578,7 +1616,6 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
                 sh->continue_request = 0;
                 continue;
             }
-            psub_reap_nonblock();
         }
         break;
     }
@@ -1657,7 +1694,7 @@ static int execute_node_internal(ASTNode *node, int *pipe_in, int *pipe_out,
     sh->exit_status = ret;
 
     if (ret && sh->running && !sh->in_condition && !sh->return_request &&
-        (node->type == NODE_COMMAND || node->type == NODE_PIPELINE))
+        (node->type == NODE_COMMAND || node->type == NODE_ARITH || node->type == NODE_PIPELINE))
         event_run(EV_ERR);
 
     /* ---- errexit (set -e) -------------------------------------------

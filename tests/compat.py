@@ -113,6 +113,39 @@ for name, args, samples in [
         raise SystemExit('Required reference missing: '+name)
     for case in samples:
         check(case, [path, *args], 'posix' if name=='dash' else name)
+for script in [
+    'for ((i=0,j=7; i<4; i++, j-=2)); do echo "$i $j"; done',
+    'for ((i=0; i<5; ++i)); do ((i==2)) && continue; echo "$i"; done',
+    'for ((;;)); do echo hit; break; done',
+    'a=(a b c); for ((i=0; i<${#a[@]}; i++)); do echo "$i"; done',
+    'for ((i=2; i; --i)); do for ((j=1; j<=2; j++)); do echo $i:$j; done; done > out; cat out',
+    '((a=b=4)); ((a*=3)); echo "$a $b"; ((a==12)); echo $?',
+    'x=0; echo $((0 && ++x)) $((1 || ++x)) $((1 ? 42 : 1/0)) "$x"',
+    'x=3; echo $((x++)) $((++x)) $((x<<=1)) $((x^=3))',
+    'echo $((2**3**2)) $((1+$((2+3)))) $((5+(3<<2)))',
+    'x="--one --two"; y=$x; echo "$y"',
+    'z=foo y=$z; echo "$y"',
+    'x="a *.c"; y=$x; echo "$y"',
+    'temp=first temp=last printenv temp; echo "${temp-none}"',
+    'temp=outer; f(){ echo "$temp"; }; temp=inner f; echo "$temp"; printenv temp; echo $?',
+    'export A=before; A=after true; printenv A',
+    'x=ok > out; cat out; echo "$x"',
+    'echo data | \\\n while read x; do echo "$x"; done',
+    'false &&\n echo bad\necho ok',
+    'echo a |\n cat',
+    'complete -o bashdefault -o default -o nospace -F cb demo; complete -p demo',
+]:
+    check(script)
+for bad in ['for ((i=0;i<3)); do echo bad; done', 'for ((i=0;i<3;i++;)); do echo bad; done',
+            'echo bad |', 'echo bad &&']:
+    rc, out, err, _ = run([exe], bad)
+    assert rc == 2 and not out and err, (bad, rc, out, err)
+    checks += 1
+for expr in ['1/0', '1+'*8, '('*140 + '1' + ')'*140]:
+    rc, out, err, _ = run([exe], 'echo $((' + expr + '))')
+    assert rc and not out and b'arithmetic' in err, (expr, rc, out, err)
+    checks += 1
+
 print('Differential and malformed input checks:', checks)
 
 # Exercise the script stream reader separately from -c, across MAX_LINE.

@@ -1761,43 +1761,28 @@ static void gen_files(CandList *l, const char *prefix, int dirs_only) {
 
 /* run a completion function, capturing stdout, then collect candidates */
 static void run_comp_func(const char *func, const char *prefix, CandList *l) {
-    char tmpl[] = "/tmp/besh_compXXXXXX";
-    int fd = mkstemp(tmpl);
-    if (fd < 0) return;
-
-    /* single-quote the current word for the function's $1 */
-    char q[1024];
-    int qo = 0;
-    q[qo++] = '\'';
-    for (const char *p = prefix; *p && qo < (int)sizeof(q) - 6; p++) {
-        if (*p == '\'') { memcpy(q + qo, "'\\''", 4); qo += 4; }
-        else q[qo++] = *p;
-    }
-    q[qo++] = '\'';
-    q[qo] = '\0';
-
-    char cmd[2048];
-    if ((size_t)(qo + strlen(func) + 2) >= sizeof(cmd)) {
-        close(fd);
-        unlink(tmpl);
-        return;
-    }
-    snprintf(cmd, sizeof(cmd), "%s %s", func, q);
-
-    /* capture the function's stdout into the temp file.  Flush any pending
-     * stdout (e.g. the banner's trailing reset) to the real tty first, so
-     * it does not pollute the captured candidates. */
+    FILE *file = tmpfile();
+    if (!file) return;
     fflush(stdout);
     int saved = dup(STDOUT_FILENO);
-    dup2(fd, STDOUT_FILENO);
-    close(fd);
-    sh_unsetenv("COMPREPLY");     /* detect whether the function sets it */
-    execute_string(cmd);
+    if (saved < 0 || dup2(fileno(file), STDOUT_FILENO) < 0) {
+        if (saved >= 0) close(saved);
+        fclose(file);
+        return;
+    }
+    var_array_clear("COMPREPLY");
+    invoke_completion(func, prefix);
     fflush(stdout);
-    if (saved >= 0) { dup2(saved, STDOUT_FILENO); close(saved); }
+    if (dup2(saved, STDOUT_FILENO) < 0) perror("besh: restoring stdout");
+    close(saved);
 
     char *creply = sh_getenv("COMPREPLY");
-    if (creply && *creply) {
+    if (var_is_array("COMPREPLY")) {
+        int n = 0;
+        char **values = var_array_values("COMPREPLY", &n);
+        for (int i = 0; i < n; i++) cand_add_filtered(l, values[i], prefix);
+        var_free_list(values, n);
+    } else if (creply && *creply) {
         char *cr = sh_strdup(creply);
         char *save = NULL;
         for (char *w = strtok_r(cr, " \t\n", &save); w;
@@ -1805,19 +1790,14 @@ static void run_comp_func(const char *func, const char *prefix, CandList *l) {
             cand_add_filtered(l, w, prefix);
         free(cr);
     } else {
-        FILE *f = fopen(tmpl, "r");
-        if (f) {
-            char buf[MAX_LINE];
-            while (fgets(buf, sizeof(buf), f)) {
-                size_t len = strlen(buf);
-                while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
-                    buf[--len] = '\0';
-                if (len > 0) cand_add_filtered(l, buf, prefix);
-            }
-            fclose(f);
+        rewind(file);
+        char buf[MAX_LINE];
+        while (fgets(buf, sizeof buf, file)) {
+            buf[strcspn(buf, "\r\n")] = 0;
+            if (*buf) cand_add_filtered(l, buf, prefix);
         }
     }
-    unlink(tmpl);
+    fclose(file);
 }
 
 int compgen_generate(const char *action, const char *wordlist, const char *func,
@@ -1957,7 +1937,7 @@ int builtin_complete(int argc, char **argv) {
     const char *wordlist = NULL, *func = NULL, *action = NULL;
     char *cmds[256];
     int ncmd = 0;
-    int print = 0, remove = 0, nospace = 0, fallback = 0;
+    int print = 0, remove = 0, nospace = 0, fallback = 0, bashdefault = 0;
 
     int i = 1;
     while (i < argc) {
@@ -1970,6 +1950,7 @@ int builtin_complete(int argc, char **argv) {
             const char *opt = argv[i+1];
             if (!strcmp(opt, "nospace")) nospace = 1;
             else if (!strcmp(opt, "default")) fallback = 1;
+            else if (!strcmp(opt, "bashdefault")) bashdefault = 1;
             else { fprintf(stderr, "besh: complete: unsupported option: %s\n", opt); return 2; }
             i += 2;
             continue;
@@ -1987,8 +1968,9 @@ int builtin_complete(int argc, char **argv) {
             for (int k = 0; k < ncmd; k++) if (!strcmp(cmds[k], c->name)) selected = 1;
             if (!selected) continue;
             printf("complete");
-            if (c->nospace) printf(" -o nospace");
+            if (c->bashdefault) printf(" -o bashdefault");
             if (c->fallback) printf(" -o default");
+            if (c->nospace) printf(" -o nospace");
             if (c->wordlist) printf(" -W '%s'", c->wordlist);
             if (c->func)     printf(" -F %s", c->func);
             if (c->action)   printf(" -A %s", c->action);
@@ -2014,6 +1996,7 @@ int builtin_complete(int argc, char **argv) {
         CompSpec *c = compspec_find(cmds[k]);
         c->nospace = nospace;
         c->fallback = fallback;
+        c->bashdefault = bashdefault;
     }
     return 0;
 }

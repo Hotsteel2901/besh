@@ -14,7 +14,7 @@ All presets use Besh's own evaluator. Reference shells are subprocesses of the t
 | editor | Readline | ZLE | built-in | history, suggestions, lexer colors, programmable Tab |
 | structured data | indexed and associative | indexed and associative | lists | indexed arrays only |
 | implicit cd | interactive option | interactive option | interactive | interactive modern, zsh and fish presets |
-| custom completion | complete | compsys | complete | -A, -W, -F, -o nospace/default subset |
+| custom completion | complete | compsys | complete | -A, -W, -F, -o nospace/default/bashdefault subset |
 
 The Bash differential cases cover selected IFS, quoted arrays, heredoc order,
 regex captures, status propagation, redirects, temporary Git and C build fixtures.
@@ -38,9 +38,25 @@ Reference manuals: [Bash](https://www.gnu.org/software/bash/manual/bash.html),
 
 GNU Make rebuilt Besh with an absolute path to Besh as SHELL and compiler
 warnings as errors on Debian 13. The Debian Git completion script
-(`/usr/share/bash-completion/completions/git`) loads in Bash 5.2. Besh
-handles the multiline function headers but still exits 2 on the C-style
-`for ((…))` loop. Do not source a full Bash completion installation in Besh.
+(`/usr/share/bash-completion/completions/git`) loads without diagnostics in
+Bash 5.2 and Besh. Both print the same registration for `complete -p git`.
+Calling its wrapper directly for `git che` returns checkout, cherry-pick and
+cherry in Bash but no candidates in Besh. The editor can fall back to its own
+developer word lists for `-o bashdefault`. This is a subset of Bash fallback
+behavior. Tab passes command, current word and previous word to callbacks
+alongside COMP_WORDS, COMP_LINE, COMP_POINT (byte offset) and COMP_CWORD.
+Standalone compgen keeps Besh's single prefix argument convention.
+Completion functions are trusted user code.
 
-实测可用 Besh 驱动 Make 构建本项目。Debian 的 Git 补全脚本仍在 C 风格
-循环处解析失败，内置 Git 候选词不能代替完整的 Bash 补全框架。
+实测可用 Besh 驱动 Make 构建本项目。Debian 的 Git 补全脚本能加载并注册规则，
+但直接调用其函数补全 git che 时仍无结果。Tab 可以通过 bashdefault 回退到
+内置开发工具候选表。建议在临时 HOME 下验证第三方配置。
+
+### Arithmetic · 算术
+
+Arithmetic expansion, commands and C-style loops share a bounded scalar evaluator.
+It supports integer assignments, increments, compound operations, comma, ternary,
+short circuiting and nested expressions. It does not implement arbitrary bases,
+recursive evaluation of variable contents or direct array subscripts. Use
+explicit parameter expansion for array lengths. A loop's continue path runs
+the update clause before testing the condition again.

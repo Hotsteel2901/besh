@@ -1,5 +1,8 @@
 # Changes since 0d1562f
 
+* Share bounded arithmetic evaluation between expansions, commands and C-style loops.
+  Fix assignment splitting, temporary environment restoration, continued pipelines
+  and callback handling. Tab supports array replies and developer word fallback.
 * Keep multiline functions intact, restore long UTF-8 history entries and diagnose a bare `[`.
 * Added shell option presets, XDG fallback, here strings, ANSI-C escapes,
   capture and pipeline arrays, mapfile/readarray, eval, builtin, hash, shopt, printf, command, lastpipe

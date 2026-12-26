@@ -1253,6 +1253,7 @@ static void line_complete(void) {
             cend++;
         char *cmdname = sh_strndup(sh->line_buf + cstart, cend - cstart);
         CompSpec *cs = compspec_find(cmdname);
+        const char *defaults = cs && cs->bashdefault ? developer_words(cmdname) : NULL;
         free(cmdname);
         if (cs) {
             int nospace = cs->nospace, fallback = cs->fallback;
@@ -1260,6 +1261,10 @@ static void line_complete(void) {
             int nc = 0;
             compgen_generate(cs->action, cs->wordlist, cs->func, word,
                              &cands, &nc);
+            if (!nc && defaults) {
+                compgen_free(cands, nc);
+                compgen_generate(NULL, defaults, NULL, word, &cands, &nc);
+            }
             if (nc > 0) {
                 line_apply_matches(cands, nc, (int)strlen(word));
                 if (nc == 1 && !nospace) line_insert(32);
@@ -1386,9 +1391,9 @@ static int reverse_search(void) {
                         "\r\x1b[K\x1b[1;36m(reverse-i-search)`%s'\x1b[0m: ",
                         pattern);
         if (cur < sh->nhist)
-            pos += snprintf(buf + pos, sizeof(buf) - pos, "%s", sh->history[cur]);
+            snprintf(buf + pos, sizeof(buf) - pos, "%s", sh->history[cur]);
         else
-            pos += snprintf(buf + pos, sizeof(buf) - pos, "%s", saved);
+            snprintf(buf + pos, sizeof(buf) - pos, "%s", saved);
         em_write(sh->term_fd, buf, strnlen(buf, sizeof(buf)));
 
         int key = read_key();

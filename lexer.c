@@ -37,6 +37,11 @@ void lexer_free(Lexer *l) {
 static void lexer_skip_whitespace(Lexer *l) {
     while (l->pos < l->len) {
         int c = (unsigned char)l->input[l->pos];
+        if (c == '\\' && l->pos + 1 < l->len && l->input[l->pos + 1] == '\n') {
+            l->pos += 2;
+            l->lineno++;
+            continue;
+        }
         if (c != ' ' && c != '\t') break;
         l->pos++;
     }

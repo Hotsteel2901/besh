@@ -131,6 +131,10 @@ void ast_free(ASTNode *node) {
     }
 
     switch (node->type) {
+    case NODE_ARITH_FOR:
+        ast_free(node->body);
+        /* fall through */
+    case NODE_ARITH:
     case NODE_COMMAND:
     case NODE_REDIRECT:
         if (node->argv) {
@@ -212,6 +216,8 @@ void ast_print(ASTNode *node, int indent) {
     case NODE_SUBSHELL: printf("SUBSHELL\n"); break;
     case NODE_BRACEGROUP: printf("BRACEGROUP\n"); break;
     case NODE_IF:       printf("IF\n"); break;
+    case NODE_ARITH:    printf("ARITH\n"); break;
+    case NODE_ARITH_FOR: printf("ARITH_FOR\n"); break;
     case NODE_FOR:      printf("FOR\n"); break;
     case NODE_WHILE:    printf("WHILE\n"); break;
     case NODE_FUNCDEF:  printf("FUNCDEF: %s\n", node->func_name); break;
@@ -593,11 +599,61 @@ static void parse_compound_redirs(Lexer *l, ASTNode *node) {
     /* bodies are read by parse_complete(), after the whole line */
 }
 
+/* The first '(' has been tokenized. Preserve the source of each clause
+ * until evaluation, including parameter references and nested parentheses. */
+static ASTNode *parse_arithmetic(Lexer *l, int loop, const char *end) {
+    const char *start = l->input + l->pos + 1;
+    ASTNode *node = ast_new(loop ? NODE_ARITH_FOR : NODE_ARITH);
+    node->argv = sh_malloc(4 * sizeof(char *));
+    int level = 0, quote = 0;
+    for (const char *p = start; p < end; p++) {
+        if (*p == 92 && p + 1 < end && quote != 39) { p++; continue; }
+        if (quote) { if (*p == quote) quote = 0; continue; }
+        if (*p == 39 || *p == '"') { quote = *p; continue; }
+        if (*p == '(') level++;
+        if (*p == ')') level--;
+        if (loop && !level && *p == ';') {
+            if (node->argc >= 2) goto invalid;
+            node->argv[node->argc++] = sh_strndup(start, p - start);
+            start = p + 1;
+        }
+    }
+    if (loop && node->argc != 2) goto invalid;
+    node->argv[node->argc++] = sh_strndup(start, end - start);
+    node->argv[node->argc] = NULL;
+    while (l->input + l->pos < end + 2)
+        if (l->input[l->pos++] == '\n') l->lineno++;
+    lexer_next(l);
+    if (!loop) return node;
+    if (l->token_type == TOK_SEMI) lexer_next(l);
+    while (l->token_type == TOK_NEWLINE) lexer_next(l);
+    if (l->token_type != TOK_WORD || strcmp(l->token_text, "do")) goto invalid;
+    lexer_next(l);
+    node->body = parse_list(l);
+    if (!node->body || l->token_type != TOK_WORD || strcmp(l->token_text, "done"))
+        goto invalid;
+    lexer_next(l);
+    return node;
+invalid:
+    fprintf(stderr, "besh: line %d: invalid arithmetic for loop\n", l->lineno);
+    l->syntax_error = 1;
+    ast_free(node);
+    return NULL;
+}
+
 /* ---- parse a command: simple_command | subshell | funcdef | if | for | while -- */
 static ASTNode *parse_command(Lexer *l) {
     ASTNode *node = NULL;
 
     if (l->token_type == TOK_LPAREN) {
+        if (l->input[l->pos] == '(') {
+            const char *end = arithmetic_end(l->input + l->pos + 1);
+            if (end) {
+                node = parse_arithmetic(l, 0, end);
+                parse_compound_redirs(l, node);
+                return node;
+            }
+        }
         /* subshell: ( list ) */
         lexer_next(l);
         node = ast_new(NODE_SUBSHELL);
@@ -745,8 +801,14 @@ static ASTNode *parse_pipeline(Lexer *l) {
     ASTNode *left = parse_command(l);
 
     while (l->token_type == TOK_PIPE) {
-        lexer_next(l);
+        do { lexer_next(l); } while (l->token_type == TOK_NEWLINE);
         ASTNode *right = parse_command(l);
+        if (!right || (right->type == NODE_COMMAND && !right->argc && !right->redirs)) {
+            ast_free(right);
+            fprintf(stderr, "besh: line %d: expected command after operator\n", l->lineno);
+            l->syntax_error = 1;
+            break;
+        }
         ASTNode *pipe = ast_new(NODE_PIPELINE);
         pipe->left = left;
         pipe->right = right;
@@ -768,8 +830,14 @@ static ASTNode *parse_and_or(Lexer *l) {
 
     while (l->token_type == TOK_AND || l->token_type == TOK_OR) {
         int type = l->token_type;
-        lexer_next(l);
+        do { lexer_next(l); } while (l->token_type == TOK_NEWLINE);
         ASTNode *right = parse_pipeline(l);
+        if (!right || (right->type == NODE_COMMAND && !right->argc && !right->redirs)) {
+            ast_free(right);
+            fprintf(stderr, "besh: line %d: expected command after operator\n", l->lineno);
+            l->syntax_error = 1;
+            break;
+        }
         ASTNode *bin = ast_new(type == TOK_AND ? NODE_AND : NODE_OR);
         bin->left = left;
         bin->right = right;
@@ -887,6 +955,14 @@ static ASTNode *parse_if(Lexer *l) {
 static ASTNode *parse_for(Lexer *l) {
     /* 'for' already consumed */
     lexer_next(l);
+
+    if (l->token_type == TOK_LPAREN && l->input[l->pos] == '(') {
+        const char *end = arithmetic_end(l->input + l->pos + 1);
+        if (end) return parse_arithmetic(l, 1, end);
+        fprintf(stderr, "besh: line %d: unterminated arithmetic loop\n", l->lineno);
+        l->syntax_error = 1;
+        return NULL;
+    }
 
     if (l->token_type != TOK_WORD) {
         fprintf(stderr, "besh: expected variable name after 'for'\n");
@@ -1099,7 +1175,8 @@ static ASTNode *parse_funcdef(Lexer *l, char *name) {
         (l->token_type == TOK_WORD && strcmp(l->token_text, "{") == 0))
         lexer_next(l);
     else {
-        fprintf(stderr, "besh: expected '{' in function definition\n");
+        fprintf(stderr, "besh: line %d: expected '{' in function %s near %.32s\n",
+                l->lineno, name, l->token_text ? l->token_text : "EOF");
         l->syntax_error = 1;
         node->func_body = NULL;
         return node;
@@ -1113,7 +1190,8 @@ static ASTNode *parse_funcdef(Lexer *l, char *name) {
         lexer_next(l);
     else {
         l->syntax_error = 1;
-        fprintf(stderr, "besh: expected '}' in function definition\n");
+        fprintf(stderr, "besh: line %d: expected '}' in function %s near %.32s\n",
+                l->lineno, name, l->token_text ? l->token_text : "EOF");
     }
 
     /* The definition is *not* registered here.  Parsing happens for the
